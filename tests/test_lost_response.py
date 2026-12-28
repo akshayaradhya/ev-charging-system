@@ -6,15 +6,17 @@ import subprocess
 import time
 from datetime import UTC, datetime
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
+import pytest
 import websockets
 from websockets.exceptions import ConnectionClosed
 from websockets.legacy.server import WebSocketServerProtocol
 from websockets.typing import Subprotocol
 
 from app.simulator import reconnect
+from app.simulator_control import RunControl, Stage
 from tests.test_end_to_end import free_port, start_server, stop_server
 
 
@@ -37,6 +39,7 @@ def test_investigate_lost_start_response(isolated_database: str) -> None:
         )
         assert registered.status_code == 201
         station_id: str = registered.json()["id"]
+        control = RunControl(run_id=uuid4(), station_id=UUID(station_id), connector_id=1)
         start: dict[str, Any] = {
             "connectorId": 1,
             "idTag": "DEMO",
@@ -107,6 +110,15 @@ def test_investigate_lost_start_response(isolated_database: str) -> None:
         assert datetime.fromisoformat(candidate["started_at"]) == datetime.fromisoformat(
             start["timestamp"]
         )
+        control.transition(expected=Stage.STARTING, target=Stage.START_OUTCOME_UNKNOWN)
+        with pytest.raises(ValueError, match="already identified or run has started"):
+            control.bind_session(
+                station_id=UUID(station_id),
+                connector_id=candidate["connector_id"],
+                transaction_id=candidate["transaction_id"],
+            )
+        assert control.view().stage == Stage.START_OUTCOME_UNKNOWN
+        assert control.view().transaction_id is None
         deadline: float = time.monotonic() + 5
         while time.monotonic() < deadline:
             station: dict[str, Any] = httpx.get(url=f"{base}/stations/{station_id}").json()
