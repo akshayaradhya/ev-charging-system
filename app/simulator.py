@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import math
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -18,6 +19,11 @@ from websockets.exceptions import InvalidStatusCode
 from websockets.legacy.client import WebSocketClientProtocol
 from websockets.typing import Subprotocol
 
+SLOWDOWN_METER_VALUES_WH: tuple[int, int, int] = (10_000, 10_006, 10_007)
+SLOWDOWN_INTERVAL_SECONDS: float = 3
+SLOWDOWN_MAX_RATE_RATIO: float = 0.5
+DEFAULT_INVESTIGATION_SECONDS: float = 120
+
 
 async def run(
     url: str,
@@ -29,8 +35,14 @@ async def run(
     reconnect_after_offline: bool = False,
     offline_seconds: float = 2,
     id_tag: str = "DEMO",
+    slowdown: bool = False,
+    investigation_seconds: float = DEFAULT_INVESTIGATION_SECONDS,
 ) -> None:
-    """Run a demo transaction, optionally reporting offline data after reconnecting."""
+    """Connect a simulated charger and optionally run a session or investigation."""
+    if slowdown and (not session or disconnect_after_start or reconnect_after_offline):
+        raise ValueError("slowdown requires a session and cannot be combined with other modes")
+    if slowdown and (not math.isfinite(investigation_seconds) or investigation_seconds <= 0):
+        raise ValueError("investigation window must be a positive finite number of seconds")
     offline_transaction_id: int | None = None
     async with websockets.connect(
         uri=f"{url.rstrip('/')}/{ocpp_identity}", subprotocols=[Subprotocol("ocpp1.6")]
@@ -99,6 +111,15 @@ async def run(
                     return
                 if reconnect_after_offline:
                     offline_transaction_id = transaction_id
+                elif slowdown:
+                    print(f"Started transaction: {transaction_id}", flush=True)
+                    await run_slowdown(
+                        charger=charger,
+                        reader=reader,
+                        connector=connector,
+                        transaction_id=transaction_id,
+                        investigation_seconds=investigation_seconds,
+                    )
                 else:
                     await send_completion(
                         charger=charger, connector=connector, transaction_id=transaction_id
@@ -176,16 +197,35 @@ async def send_completion(
     stopped_at: str | None = None,
 ) -> None:
     """Send one reading followed by the final stop and require valid responses."""
+    await send_reading(
+        charger=charger,
+        connector=connector,
+        transaction_id=transaction_id,
+        energy_wh=12_000,
+        observed_at=reading_at or datetime.now(UTC).isoformat(),
+    )
+    await send_stop(
+        charger=charger,
+        transaction_id=transaction_id,
+        meter_stop_wh=13_500,
+        stopped_at=stopped_at or datetime.now(UTC).isoformat(),
+    )
+
+
+async def send_reading(
+    charger: ChargePoint, connector: int, transaction_id: int, energy_wh: int, observed_at: str
+) -> None:
+    """Send one cumulative imported-energy reading and require its acknowledgement."""
     reading: object = await charger.call(
         payload=call.MeterValues(
             connector_id=connector,
             transaction_id=transaction_id,
             meter_value=[
                 {
-                    "timestamp": reading_at or datetime.now(UTC).isoformat(),
+                    "timestamp": observed_at,
                     "sampled_value": [
                         {
-                            "value": "12000",
+                            "value": str(energy_wh),
                             "measurand": "Energy.Active.Import.Register",
                             "unit": "Wh",
                         }
@@ -197,17 +237,75 @@ async def send_completion(
     )
     if not isinstance(reading, call_result.MeterValues):
         raise RuntimeError("charger did not receive a valid meter response")
+
+
+async def send_stop(
+    charger: ChargePoint, transaction_id: int, meter_stop_wh: int, stopped_at: str
+) -> None:
+    """Report a final meter value and require a valid stop response."""
     stop: object = await charger.call(
         payload=call.StopTransaction(
             transaction_id=transaction_id,
-            meter_stop=13_500,
-            timestamp=stopped_at or datetime.now(UTC).isoformat(),
+            meter_stop=meter_stop_wh,
+            timestamp=stopped_at,
         ),
         suppress=False,
     )
     if not isinstance(stop, call_result.StopTransaction):
         raise RuntimeError("charger did not receive a valid stop response")
     print(f"Completed transaction: {transaction_id}", flush=True)
+
+
+def slowdown_is_sufficient(readings: list[tuple[datetime, int]]) -> bool:
+    """Compare average rates using the timestamps and values sent by the charger."""
+    if len(readings) != 3:
+        return False
+    (first_at, first_wh), (second_at, second_wh), (third_at, third_wh) = readings
+    first_seconds: float = (second_at - first_at).total_seconds()
+    second_seconds: float = (third_at - second_at).total_seconds()
+    first_delta: int = second_wh - first_wh
+    second_delta: int = third_wh - second_wh
+    if first_seconds <= 0 or second_seconds <= 0 or first_delta <= 0 or second_delta < 0:
+        return False
+    return second_delta / second_seconds <= SLOWDOWN_MAX_RATE_RATIO * first_delta / first_seconds
+
+
+async def run_slowdown(
+    charger: ChargePoint,
+    reader: asyncio.Task[None],
+    connector: int,
+    transaction_id: int,
+    investigation_seconds: float,
+) -> None:
+    """Send a slowdown profile, hold the connection, then report a stop."""
+    readings: list[tuple[datetime, int]] = []
+    for index, energy_wh in enumerate(SLOWDOWN_METER_VALUES_WH):
+        if index:
+            await asyncio.sleep(delay=SLOWDOWN_INTERVAL_SECONDS)
+        observed_at: datetime = datetime.now(UTC)
+        await send_reading(
+            charger=charger,
+            connector=connector,
+            transaction_id=transaction_id,
+            energy_wh=energy_wh,
+            observed_at=observed_at.isoformat(),
+        )
+        readings.append((observed_at, energy_wh))
+    if not slowdown_is_sufficient(readings=readings):
+        raise RuntimeError("slowdown setup failed: actual reading intervals did not meet threshold")
+    if reader.done():
+        raise RuntimeError("charger disconnected before the investigation window")
+    print(f"Investigation ready: transaction {transaction_id}", flush=True)
+    completed, _ = await asyncio.wait({reader}, timeout=investigation_seconds)
+    if completed:
+        await reader
+        raise RuntimeError("charger disconnected during the investigation window")
+    await send_stop(
+        charger=charger,
+        transaction_id=transaction_id,
+        meter_stop_wh=readings[-1][1],
+        stopped_at=datetime.now(UTC).isoformat(),
+    )
 
 
 def main() -> None:
@@ -218,7 +316,7 @@ def main() -> None:
     parser.add_argument("--connector", type=int, default=1)
     parser.add_argument("--id-tag", default="DEMO", help="Simulated charging identifier.")
     parser.add_argument("--hold", type=float, default=30)
-    parser.add_argument("--session", action="store_true", help="Run a 3,500 Wh charging session.")
+    parser.add_argument("--session", action="store_true", help="Run a charging session.")
     parser.add_argument(
         "--disconnect-after-start",
         action="store_true",
@@ -232,6 +330,15 @@ def main() -> None:
     parser.add_argument(
         "--offline-seconds", type=float, default=2, help="Seconds to wait before reconnecting."
     )
+    parser.add_argument(
+        "--slowdown", action="store_true", help="With --session, run a slowdown investigation."
+    )
+    parser.add_argument(
+        "--investigation-seconds",
+        type=float,
+        default=DEFAULT_INVESTIGATION_SECONDS,
+        help="Connected slowdown investigation window in seconds (default: 120).",
+    )
     args: argparse.Namespace = parser.parse_args()
     if args.disconnect_after_start and not args.session:
         parser.error("--disconnect-after-start requires --session")
@@ -239,6 +346,14 @@ def main() -> None:
         parser.error("--reconnect-after-offline requires --session")
     if args.disconnect_after_start and args.reconnect_after_offline:
         parser.error("disconnect and reconnect modes cannot be combined")
+    if args.slowdown and (
+        not args.session or args.disconnect_after_start or args.reconnect_after_offline
+    ):
+        parser.error("--slowdown requires --session and cannot be combined with disconnect modes")
+    if args.slowdown and (
+        not math.isfinite(args.investigation_seconds) or args.investigation_seconds <= 0
+    ):
+        parser.error("--investigation-seconds must be positive and finite")
     if args.offline_seconds <= 0:
         parser.error("--offline-seconds must be positive")
     asyncio.run(
@@ -252,6 +367,8 @@ def main() -> None:
             reconnect_after_offline=args.reconnect_after_offline,
             offline_seconds=args.offline_seconds,
             id_tag=args.id_tag,
+            slowdown=args.slowdown,
+            investigation_seconds=args.investigation_seconds,
         )
     )
 
