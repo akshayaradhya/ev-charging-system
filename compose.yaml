@@ -146,7 +146,7 @@ services:
       RABBITMQ_DEFAULT_USER: charging
       RABBITMQ_DEFAULT_PASS: local-only
     healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_listener", "5672"]
       interval: 5s
       timeout: 5s
       retries: 30
