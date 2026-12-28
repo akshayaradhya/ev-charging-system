@@ -6,7 +6,9 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from http import HTTPStatus
 from typing import Any
@@ -461,9 +463,125 @@ def test_multiple_ocpp_readings_are_available_in_session(isolated_database: str)
         stop_server(process=service)
 
 
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_slowdown_investigation_window(isolated_database: str, interrupted: bool) -> None:
+    """Expose a measured slowdown while connected and handle each termination path."""
+    gateway_port: int = free_port()
+    session_port: int = free_port()
+    gateway_url: str = f"http://127.0.0.1:{gateway_port}"
+    session_url: str = f"http://127.0.0.1:{session_port}"
+    identity: str = f"slowdown-{uuid4().hex}"
+    service: subprocess.Popen[bytes] = start_server(
+        port=session_port, module="session_service.main:app"
+    )
+    gateway: subprocess.Popen[bytes] | None = None
+    simulator: subprocess.Popen[bytes] | None = None
+    try:
+        gateway = start_server(port=gateway_port, session_url=session_url)
+        registration: httpx.Response = httpx.post(
+            url=f"{gateway_url}/stations", json={"ocpp_identity": identity, "connectors": [1]}
+        )
+        assert registration.status_code == 201, registration.text
+        station_id: str = registration.json()["id"]
+        with tempfile.TemporaryFile() as output:
+            simulator = subprocess.Popen(
+                args=[
+                    sys.executable,
+                    "-m",
+                    "app.simulator",
+                    "--url",
+                    f"ws://127.0.0.1:{gateway_port}/ocpp",
+                    "--ocpp-identity",
+                    identity,
+                    "--session",
+                    "--slowdown",
+                    "--investigation-seconds",
+                    "30",
+                    "--hold",
+                    "0",
+                ],
+                stdout=output,
+                stderr=subprocess.STDOUT,
+            )
+            deadline: float = time.monotonic() + 45
+            transaction_id: int | None = None
+            while time.monotonic() < deadline:
+                text: str = os.pread(output.fileno(), 65_536, 0).decode()
+                for line in text.splitlines(keepends=True):
+                    if line.endswith("\n") and line.startswith("Investigation ready: transaction "):
+                        transaction_id = int(
+                            line.removeprefix("Investigation ready: transaction ").strip()
+                        )
+                        break
+                if transaction_id is not None:
+                    break
+                assert simulator.poll() is None, text
+                time.sleep(0.1)
+            assert transaction_id is not None, f"slowdown did not become ready in time: {text}"
+            assert simulator.poll() is None
+
+            station_response: httpx.Response = httpx.get(url=f"{gateway_url}/stations/{station_id}")
+            assert station_response.status_code == 200, station_response.text
+            assert station_response.json()["connection_state"] == "connected"
+            response: httpx.Response = httpx.get(url=f"{gateway_url}/sessions/{transaction_id}")
+            assert response.status_code == 200, response.text
+            session: dict[str, Any] = response.json()
+            assert session["station_id"] == station_id
+            assert session["connector_id"] == 1
+            assert session["state"] == "active" and session["stopped_at"] is None
+            readings: list[dict[str, Any]] = session["readings"]
+            assert [reading["energy_wh"] for reading in readings] == [10_000, 10_006, 10_007]
+            observed: list[datetime] = [
+                datetime.fromisoformat(reading["observed_at"]) for reading in readings
+            ]
+            assert all(
+                datetime.fromisoformat(reading["received_at"]).utcoffset() is not None
+                for reading in readings
+            )
+            first_seconds: float = (observed[1] - observed[0]).total_seconds()
+            second_seconds: float = (observed[2] - observed[1]).total_seconds()
+            assert first_seconds > 0 and second_seconds > 0
+            first_rate: float = (
+                readings[1]["energy_wh"] - readings[0]["energy_wh"]
+            ) / first_seconds
+            second_rate: float = (
+                readings[2]["energy_wh"] - readings[1]["energy_wh"]
+            ) / second_seconds
+            assert second_rate <= first_rate * 0.5
+
+            if interrupted:
+                simulator.terminate()
+            returncode: int = simulator.wait(timeout=45)
+            if not interrupted:
+                assert returncode == 0, os.pread(output.fileno(), 65_536, 0).decode()
+            response = httpx.get(url=f"{gateway_url}/sessions/{transaction_id}")
+            assert response.status_code == 200, response.text
+            session = response.json()
+            if interrupted:
+                assert session["state"] == "active" and session["stopped_at"] is None
+            else:
+                assert session["state"] == "completed"
+                assert session["meter_stop_wh"] == 10_007
+                assert session["energy_wh"] == 7
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                station_response = httpx.get(url=f"{gateway_url}/stations/{station_id}")
+                assert station_response.status_code == 200, station_response.text
+                if station_response.json()["connection_state"] == "disconnected":
+                    break
+                time.sleep(0.1)
+            assert station_response.json()["connection_state"] == "disconnected"
+    finally:
+        if simulator is not None and simulator.poll() is None:
+            simulator.kill()
+            simulator.wait(timeout=10)
+        if gateway is not None:
+            stop_server(process=gateway)
+        stop_server(process=service)
+
+
 def test_session_across_gateway_and_service_restart(isolated_database: str) -> None:
     """Run the simulator, check the recorded energy and enforce session invariants."""
-    from concurrent.futures import ThreadPoolExecutor
 
     gateway_port: int = free_port()
     session_port: int = free_port()
