@@ -175,20 +175,39 @@ The simulator uses connector `1` by default. When reusing a station, ensure that
 
 If `DEMO` already exists, query it with `curl -fsS 'http://localhost:8000/charging-tags?id_tag=DEMO'`. If it is active, skip its creation. Otherwise, use its returned `version` as `expected_version` in the identifier command above to activate it.
 
-### Investigate a slowdown
+### Investigation scenarios
 
-After registering a station and activating `DEMO`, run the simulator for a connector without an active session:
+With the services running and `DEMO` active, use a registered connector without an active session. Replace `demo-1` with your station identity.
+
+**Disconnect**
+
+```sh
+docker compose run --rm app python -m app.simulator \
+  --ocpp-identity demo-1 --session --disconnect-after-start
+```
+
+The simulator prints the transaction ID and disconnects without a stop, leaving the session active. The records do not establish the cause or whether physical charging continued.
+
+**Slowdown**
 
 ```sh
 docker compose run --rm app python -m app.simulator \
   --ocpp-identity demo-1 --session --slowdown --hold 0
 ```
 
-The simulator sends three cumulative readings: 10,000, 10,006 and 10,007 Wh, with approximately three seconds between readings. It uses their actual device timestamps to compare the two intervals. It prints `Investigation ready: transaction <id>` only after all readings are acknowledged and the later average rate is at most half the earlier rate. Scheduling and network delays affect the actual rates; if the timestamps do not meet that threshold, setup fails.
+The simulator sends 10,000, 10,006 and 10,007 Wh approximately three seconds apart. It prints `Investigation ready: transaction <id>` when acknowledged readings show the later average rate is at most half the earlier rate, based on actual timestamps. Setup fails if the threshold is not met. The readings do not establish the cause.
 
-The charger remains connected and the session remains active for two minutes after the ready message. Use the station ID and printed transaction ID to query the station, session and activity endpoints above. The session's readings include device observation and service receipt timestamps. The activity view is asynchronous and limited to the latest 100 events; an event not returned is not proof that it did not occur. The readings show a rate change but do not establish its cause.
+The charger stays connected and the session active for two minutes, then sends a stop. Change the window with `--investigation-seconds`. An interruption or setup failure can leave the session active without a stop.
 
-After the window, the simulator reports a stop using the last meter value. Use `--investigation-seconds` to choose a different positive window. Interrupting the simulator or a setup failure can close the connection without a recorded stop, leaving the session active. To repeat after that, register a new station or use another connector; existing records are not deleted.
+**Inspect and repeat**
+
+Use the station ID and printed transaction ID with the queries above. Station data includes the last observed connection and reported connector status; readings include observation and receipt timestamps. Find active sessions with:
+
+```sh
+curl -fsS 'http://localhost:8000/stations/REPLACE_WITH_STATION_ID/sessions?state=active'
+```
+
+Activity is asynchronous and limited to 100 events; an absent event may be delayed or outside the limit. To repeat after a session remains active, use a new station or another registered connector. Existing records remain in place.
 
 ## Scope and limitations
 
