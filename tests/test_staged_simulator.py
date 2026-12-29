@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
@@ -132,9 +133,20 @@ def test_staged_profile_finishes_after_request_or_timeout(
             assert "profile" not in station.json()
             final_meter = expected_readings[-1]
             if advance_requested:
-                advance_id = str(uuid4())
-                advance = httpx.post(f"{path}/advance", json={"request_id": advance_id})
-                assert advance.status_code == 202
+
+                def request_advance(request_id: str) -> httpx.Response:
+                    """Send one controller's advance request to the running simulator."""
+                    return httpx.post(f"{path}/advance", json={"request_id": request_id})
+
+                request_ids: list[str] = [str(uuid4()), str(uuid4())]
+                with ThreadPoolExecutor(max_workers=2) as executor:
+                    responses: list[httpx.Response] = list(
+                        executor.map(request_advance, request_ids)
+                    )
+                assert sorted(response.status_code for response in responses) == [202, 409]
+                advance = next(response for response in responses if response.status_code == 202)
+                advance_id: str = advance.json()["advance_request_id"]
+                assert advance_id in request_ids
                 deadline = time.monotonic() + 30
                 while time.monotonic() < deadline:
                     view = httpx.get(path).json()
