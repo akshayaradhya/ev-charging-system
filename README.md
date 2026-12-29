@@ -253,7 +253,7 @@ curl -fsS -X POST http://localhost:8003/runs/RUN_ID/finish \
 
 Use a new request ID for each run and reuse it when retrying the same request. The state becomes `finished` when the simulator verifies the completed session, or `outcome_unknown` if it cannot verify the stop. An unverified recovery reading leaves the run in `advance_outcome_unknown`; it is not sent again. A deauthorized start remains a failed scenario even if stopped.
 
-The unauthenticated control API is for local use and remains available for 10 seconds after the run ends. Its state is lost on restart. An interruption, setup failure or uncertain advance can leave a session active.
+The unauthenticated control API is for local use and remains available for 10 seconds after the run ends. After that, the endpoint closes. A restart creates a new run; the previous run and its request IDs cannot be recovered through the control API. An interruption, setup failure or uncertain advance can leave a session active, which remains queryable through the session API.
 
 ## Scope and limitations
 

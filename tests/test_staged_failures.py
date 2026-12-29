@@ -3,6 +3,7 @@
 import asyncio
 import json
 import subprocess
+import sys
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any
@@ -480,6 +481,118 @@ def test_disconnect_after_recovery_is_visible_through_control_api(
                 if not task.done():
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(exercise())
+
+
+def test_restart_does_not_restore_interrupted_run(
+    staged_services: tuple[str, str, str, UUID],
+) -> None:
+    """An accepted advance cannot be retried after the simulator process is killed."""
+    base, _, identity, station_id = staged_services
+    control_port: int = free_port()
+    control_base: str = f"http://127.0.0.1:{control_port}"
+
+    async def exercise() -> None:
+        """Interrupt a running process and start another on the same control port."""
+        processes: list[asyncio.subprocess.Process] = []
+
+        async def start() -> tuple[asyncio.subprocess.Process, str]:
+            """Start a simulator and read its generated run ID."""
+            process = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-m",
+                "app.staged_simulator",
+                "--station-id",
+                str(station_id),
+                "--ocpp-identity",
+                identity,
+                "--url",
+                base.replace("http://", "ws://") + "/ocpp",
+                "--gateway-url",
+                base,
+                "--control-host",
+                "127.0.0.1",
+                "--control-port",
+                str(control_port),
+                "--diagnosis-seconds",
+                "60",
+                "--profile",
+                "slowdown",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            processes.append(process)
+            assert process.stdout is not None
+            async with asyncio.timeout(20):
+                while line := await process.stdout.readline():
+                    text: str = line.decode()
+                    if text.startswith("Run ID: "):
+                        return process, text.removeprefix("Run ID: ").strip()
+            raise AssertionError("simulator exited without a run ID")
+
+        try:
+            async with httpx.AsyncClient(timeout=2) as client:
+                first, first_run_id = await start()
+                first_path: str = f"{control_base}/runs/{first_run_id}"
+                async with asyncio.timeout(20):
+                    while True:
+                        view = (await client.get(first_path)).json()
+                        if view["stage"] == "initial_ready":
+                            break
+                        assert view["stage"] == "starting", view
+                        await asyncio.sleep(0.05)
+                transaction_id: int = view["transaction_id"]
+                initial_session = await client.get(f"{base}/sessions/{transaction_id}")
+                assert initial_session.status_code == 200, initial_session.text
+                initial_readings: list[dict[str, Any]] = initial_session.json()["readings"]
+                assert len(initial_readings) == 3
+                request_id: str = str(uuid4())
+                advance = await client.post(
+                    f"{first_path}/advance", json={"request_id": request_id}
+                )
+                assert advance.status_code == 202, advance.text
+                assert advance.json()["stage"] == "advancing"
+                assert advance.json()["advance_request_id"] == request_id
+                first.kill()
+                await first.wait()
+                with pytest.raises(httpx.ConnectError):
+                    await client.get(first_path)
+                async with asyncio.timeout(20):
+                    while True:
+                        station = await client.get(f"{base}/stations/{station_id}")
+                        assert station.status_code == 200, station.text
+                        if station.json()["connection_state"] == "disconnected":
+                            break
+                        await asyncio.sleep(0.05)
+                session = await client.get(f"{base}/sessions/{transaction_id}")
+                assert session.status_code == 200 and session.json()["state"] == "active"
+                assert session.json()["readings"][: len(initial_readings)] == initial_readings
+
+                _, second_run_id = await start()
+                assert second_run_id != first_run_id
+                assert (await client.get(first_path)).status_code == 404
+                assert (
+                    await client.post(f"{first_path}/advance", json={"request_id": request_id})
+                ).status_code == 404
+                second_path: str = f"{control_base}/runs/{second_run_id}"
+                async with asyncio.timeout(20):
+                    while True:
+                        view = (await client.get(second_path)).json()
+                        if view["stage"] == "failed":
+                            break
+                        assert view["stage"] == "starting", view
+                        await asyncio.sleep(0.05)
+                assert view["failure_detail"] == "session start rejected"
+                assert view["transaction_id"] is None
+                original = await client.get(f"{base}/sessions/{transaction_id}")
+                assert original.status_code == 200 and original.json()["state"] == "active"
+                assert original.json()["readings"][: len(initial_readings)] == initial_readings
+        finally:
+            for process in processes:
+                if process.returncode is None:
+                    process.kill()
+                    await process.wait()
 
     asyncio.run(exercise())
 
