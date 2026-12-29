@@ -1,0 +1,278 @@
+"""Exercise staged simulator decisions and uncertain stop outcomes end to end."""
+
+import asyncio
+import json
+import subprocess
+from collections.abc import Iterator
+from datetime import UTC, datetime
+from typing import Any
+from uuid import UUID, uuid4
+
+import httpx
+import pytest
+import websockets
+from websockets.legacy.server import WebSocketServerProtocol
+from websockets.typing import Subprotocol
+
+from app import staged_simulator
+from app.simulator_control import RunControl, Stage
+from tests.test_end_to_end import free_port, start_server, stop_server
+
+
+@pytest.fixture
+def staged_services(isolated_database: str) -> Iterator[tuple[str, str, str, UUID]]:
+    """Start isolated session and gateway services with a registered charger."""
+    gateway_port, session_port = free_port(), free_port()
+    base = f"http://127.0.0.1:{gateway_port}"
+    session_url = f"http://127.0.0.1:{session_port}"
+    identity = f"staged-failure-{uuid4().hex}"
+    service = start_server(port=session_port, module="session_service.main:app")
+    gateway: subprocess.Popen[bytes] | None = None
+    try:
+        gateway = start_server(port=gateway_port, session_url=session_url)
+        registration = httpx.post(
+            f"{base}/stations", json={"ocpp_identity": identity, "connectors": [1]}
+        )
+        assert registration.status_code == 201, registration.text
+        yield base, session_url, identity, UUID(registration.json()["id"])
+    finally:
+        if gateway is not None:
+            stop_server(gateway)
+        stop_server(service)
+
+
+def test_staged_start_rejection_is_not_unknown(
+    staged_services: tuple[str, str, str, UUID],
+) -> None:
+    """An occupied connector causes a definite start rejection without another session."""
+    base, session_url, identity, station_id = staged_services
+    existing = httpx.post(
+        f"{session_url}/sessions",
+        json={
+            "station_id": str(station_id),
+            "connector_id": 1,
+            "started_at": datetime.now(UTC).isoformat(),
+            "meter_start_wh": 10000,
+            "id_tag": "DEMO",
+        },
+    )
+    assert existing.status_code == 201, existing.text
+    control = RunControl(run_id=uuid4(), station_id=station_id, connector_id=1)
+
+    async def exercise() -> None:
+        """Run the real charger against the occupied connector."""
+        async with httpx.AsyncClient(base_url=base, timeout=2) as client:
+            await staged_simulator.run_slowdown_scenario(
+                control, client, base.replace("http://", "ws://") + "/ocpp", identity, "DEMO", 1
+            )
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=20))
+    assert control.view().stage == Stage.FAILED
+    assert control.view().failure_detail == "session start rejected"
+    assert control.view().transaction_id is None
+    sessions = httpx.get(f"{base}/stations/{station_id}/sessions?state=active")
+    assert sessions.status_code == 200 and len(sessions.json()) == 1
+    assert sessions.json()[0]["transaction_id"] == existing.json()["transaction_id"]
+
+
+def test_staged_deauthorized_start_sends_stop(
+    staged_services: tuple[str, str, str, UUID],
+) -> None:
+    """A tag disabled after authorization results in a recorded deauthorized stop."""
+    base, _, identity, station_id = staged_services
+    proxy_port = free_port()
+    gateway_ws = base.replace("http://", "ws://") + f"/ocpp/{identity}"
+    control = RunControl(run_id=uuid4(), station_id=station_id, connector_id=1)
+    stops: list[dict[str, Any]] = []
+
+    async def proxy(charger: WebSocketServerProtocol) -> None:
+        """Disable the tag immediately before forwarding the start transaction."""
+        async with websockets.connect(
+            gateway_ws, subprotocols=[Subprotocol("ocpp1.6")]
+        ) as upstream:
+            async for raw in charger:
+                message: list[Any] = json.loads(raw)
+                if message[2] == "StartTransaction":
+                    async with httpx.AsyncClient(base_url=base) as client:
+                        result = await client.put(
+                            "/charging-tags",
+                            json={"id_tag": "DEMO", "active": False, "expected_version": 1},
+                        )
+                        assert result.status_code == 200, result.text
+                if message[2] == "StopTransaction":
+                    stops.append(message[3])
+                await upstream.send(raw)
+                await charger.send(await upstream.recv())
+
+    async def exercise() -> None:
+        """Run the charger through the decision-changing proxy."""
+        async with websockets.serve(
+            proxy, "127.0.0.1", proxy_port, subprotocols=[Subprotocol("ocpp1.6")]
+        ):
+            async with httpx.AsyncClient(base_url=base, timeout=2) as client:
+                await staged_simulator.run_slowdown_scenario(
+                    control, client, f"ws://127.0.0.1:{proxy_port}", identity, "DEMO", 1
+                )
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=20))
+    assert len(stops) == 1 and stops[0]["reason"] == "DeAuthorized"
+    assert stops[0]["meterStop"] == 10000
+    view = control.view()
+    assert view.stage == Stage.FAILED_WITH_STOP
+    assert view.failure_detail == "transaction was not authorized"
+    session = httpx.get(f"{base}/sessions/{view.transaction_id}")
+    assert session.status_code == 200
+    assert session.json()["authorization_status"] == "invalid"
+    assert session.json()["state"] == "completed" and session.json()["readings"] == []
+
+
+def test_staged_lost_stop_response_is_reconciled(
+    staged_services: tuple[str, str, str, UUID], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A committed stop is confirmed by query even when its OCPP response is lost."""
+    base, _, identity, station_id = staged_services
+    proxy_port = free_port()
+    gateway_ws = base.replace("http://", "ws://") + f"/ocpp/{identity}"
+    control = RunControl(run_id=uuid4(), station_id=station_id, connector_id=1)
+    stops: list[dict[str, Any]] = []
+    monkeypatch.setattr(staged_simulator, "SLOWDOWN_INTERVAL_SECONDS", 1)
+    monkeypatch.setattr(staged_simulator, "STOP_RESPONSE_TIMEOUT_SECONDS", 1)
+
+    async def proxy(charger: WebSocketServerProtocol) -> None:
+        """Forward the stop, then close without forwarding its successful response."""
+        async with websockets.connect(
+            gateway_ws, subprotocols=[Subprotocol("ocpp1.6")]
+        ) as upstream:
+            async for raw in charger:
+                message: list[Any] = json.loads(raw)
+                await upstream.send(raw)
+                response = await upstream.recv()
+                if message[2] == "StopTransaction":
+                    stops.append(message[3])
+                    assert json.loads(response)[0] == 3
+                    await charger.close()
+                    return
+                await charger.send(response)
+
+    async def exercise() -> None:
+        """Request a finish once the real session evidence is ready."""
+        async with websockets.serve(
+            proxy, "127.0.0.1", proxy_port, subprotocols=[Subprotocol("ocpp1.6")]
+        ):
+            async with httpx.AsyncClient(base_url=base, timeout=2) as client:
+                task = asyncio.create_task(
+                    staged_simulator.run_slowdown_scenario(
+                        control, client, f"ws://127.0.0.1:{proxy_port}", identity, "DEMO", 20
+                    )
+                )
+                try:
+                    async with asyncio.timeout(15):
+                        while control.view().stage != Stage.INITIAL_READY:
+                            if task.done():
+                                await task
+                                raise AssertionError(f"run ended early: {control.view()}")
+                            await asyncio.sleep(0.05)
+                    control.request_finish(request_id=uuid4())
+                    await asyncio.wait_for(task, timeout=15)
+                finally:
+                    if not task.done():
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(exercise())
+    assert len(stops) == 1
+    view = control.view()
+    assert view.stage == Stage.FINISHED
+    session = httpx.get(f"{base}/sessions/{view.transaction_id}")
+    assert session.status_code == 200
+    assert session.json()["state"] == "completed" and session.json()["meter_stop_wh"] == 10007
+
+
+def test_lost_stop_response_with_unavailable_query_remains_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lost stop response and unavailable session query cannot confirm completion."""
+    from unittest.mock import AsyncMock, Mock
+
+    from ocpp.v16 import ChargePoint
+
+    control = RunControl(run_id=uuid4(), station_id=uuid4(), connector_id=1)
+    control.bind_session(station_id=control.station_id, connector_id=1, transaction_id=42)
+    control.transition(expected=Stage.STARTING, target=Stage.INITIAL_READY)
+    request_id = uuid4()
+    control.request_finish(request_id=request_id)
+    charger = Mock(spec=ChargePoint)
+    charger.call = AsyncMock(side_effect=TimeoutError())
+    monkeypatch.setattr(staged_simulator, "EVIDENCE_TIMEOUT_SECONDS", 0.05)
+
+    def unavailable(request: httpx.Request) -> httpx.Response:
+        """Make the session query fail independently of the stop."""
+        return httpx.Response(status_code=503, request=request)
+
+    async def exercise() -> None:
+        """Attempt the stop and bounded evidence query."""
+        async with httpx.AsyncClient(
+            base_url="http://gateway", transport=httpx.MockTransport(unavailable)
+        ) as client:
+            await staged_simulator.finish_session(
+                charger=charger,
+                client=client,
+                control=control,
+                transaction_id=42,
+                readings=[],
+                meter_stop_wh=10000,
+            )
+
+    asyncio.run(exercise())
+    assert control.view().stage == Stage.OUTCOME_UNKNOWN
+    assert control.request_finish(request_id=request_id).stage == Stage.OUTCOME_UNKNOWN
+    charger.call.assert_awaited_once()
+
+
+def test_confirmed_cleanup_does_not_mark_failed_scenario_successful() -> None:
+    """A recorded stop does not erase an earlier scenario failure."""
+    control = RunControl(run_id=uuid4(), station_id=uuid4(), connector_id=1)
+    control.bind_session(station_id=control.station_id, connector_id=1, transaction_id=42)
+    control.transition(
+        expected=Stage.STARTING, target=Stage.FAILED, failure_detail="transaction not authorized"
+    )
+    control.request_finish(request_id=uuid4())
+    with pytest.raises(ValueError, match="failed scenario"):
+        control.transition(expected=Stage.FINISHING, target=Stage.FINISHED)
+    view = control.transition(expected=Stage.FINISHING, target=Stage.FAILED_WITH_STOP)
+    assert view.failure_detail == "transaction not authorized"
+
+
+def test_unexpected_stop_error_is_raised_after_reconciliation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unexpected error remains visible without assuming the stop failed."""
+    from unittest.mock import AsyncMock, Mock
+
+    from ocpp.v16 import ChargePoint
+
+    control = RunControl(run_id=uuid4(), station_id=uuid4(), connector_id=1)
+    control.bind_session(station_id=control.station_id, connector_id=1, transaction_id=42)
+    control.transition(expected=Stage.STARTING, target=Stage.INITIAL_READY)
+    control.request_finish(request_id=uuid4())
+    charger = Mock(spec=ChargePoint)
+    charger.call = AsyncMock(side_effect=RuntimeError("unexpected error"))
+    evidence = AsyncMock(return_value=False)
+    monkeypatch.setattr(staged_simulator, "wait_for_session", evidence)
+
+    async def exercise() -> None:
+        """Attempt a stop that raises an unexpected error."""
+        async with httpx.AsyncClient(base_url="http://gateway") as client:
+            await staged_simulator.finish_session(
+                charger=charger,
+                client=client,
+                control=control,
+                transaction_id=42,
+                readings=[],
+                meter_stop_wh=10000,
+            )
+
+    with pytest.raises(RuntimeError, match="unexpected error"):
+        asyncio.run(exercise())
+    evidence.assert_awaited_once()
+    assert control.view().stage == Stage.OUTCOME_UNKNOWN

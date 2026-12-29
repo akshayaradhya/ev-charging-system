@@ -1,0 +1,164 @@
+"""Exercise the staged slowdown control endpoint against the gateway and session API."""
+
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime
+from typing import Any
+from uuid import uuid4
+
+import httpx
+import pytest
+
+from tests.test_end_to_end import free_port, start_server, stop_server
+
+
+@pytest.mark.parametrize("finish_requested", [True, False])
+def test_staged_slowdown_finishes_after_request_or_timeout(
+    isolated_database: str, finish_requested: bool
+) -> None:
+    """Expose queryable evidence while connected, then verify the recorded stop."""
+    gateway_port, session_port, control_port = free_port(), free_port(), free_port()
+    base = f"http://127.0.0.1:{gateway_port}"
+    control_base = f"http://127.0.0.1:{control_port}"
+    identity = f"staged-{uuid4().hex}"
+    service = start_server(port=session_port, module="session_service.main:app")
+    gateway: subprocess.Popen[bytes] | None = None
+    simulator: subprocess.Popen[bytes] | None = None
+    try:
+        gateway = start_server(port=gateway_port, session_url=f"http://127.0.0.1:{session_port}")
+        registered = httpx.post(
+            f"{base}/stations", json={"ocpp_identity": identity, "connectors": [1]}
+        )
+        assert registered.status_code == 201, registered.text
+        station_id: str = registered.json()["id"]
+        with tempfile.TemporaryFile() as output:
+            simulator = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "app.staged_simulator",
+                    "--station-id",
+                    station_id,
+                    "--ocpp-identity",
+                    identity,
+                    "--url",
+                    f"ws://127.0.0.1:{gateway_port}/ocpp",
+                    "--gateway-url",
+                    base,
+                    "--control-host",
+                    "127.0.0.1",
+                    "--control-port",
+                    str(control_port),
+                    "--diagnosis-seconds",
+                    "15",
+                ],
+                stdout=output,
+                stderr=subprocess.STDOUT,
+            )
+            deadline = time.monotonic() + 45
+            run_id: str | None = None
+            while time.monotonic() < deadline:
+                log = os.pread(output.fileno(), 65536, 0).decode()
+                for line in log.splitlines():
+                    if line.startswith("Run ID: "):
+                        run_id = line.removeprefix("Run ID: ").strip()
+                if run_id is not None:
+                    break
+                assert simulator.poll() is None, log
+                time.sleep(0.1)
+            assert run_id is not None, log
+            path = f"{control_base}/runs/{run_id}"
+            deadline = time.monotonic() + 45
+            view: dict[str, Any] = {}
+            while time.monotonic() < deadline:
+                response = httpx.get(path)
+                assert response.status_code == 200, response.text
+                view = response.json()
+                if view["stage"] == "initial_ready":
+                    break
+                assert view["stage"] == "starting", view
+                assert simulator.poll() is None, os.pread(output.fileno(), 65536, 0).decode()
+                time.sleep(0.1)
+            assert view["stage"] == "initial_ready", view
+            assert view["station_id"] == station_id and view["connector_id"] == 1
+            transaction_id: int = view["transaction_id"]
+            session_response = httpx.get(f"{base}/sessions/{transaction_id}")
+            assert session_response.status_code == 200, session_response.text
+            session = session_response.json()
+            assert session["state"] == "active"
+            assert [reading["energy_wh"] for reading in session["readings"]] == [
+                10000,
+                10006,
+                10007,
+            ]
+            observed = [
+                datetime.fromisoformat(reading["observed_at"]) for reading in session["readings"]
+            ]
+            first = (observed[1] - observed[0]).total_seconds()
+            second = (observed[2] - observed[1]).total_seconds()
+            assert first > 0 and second > 0 and 1 / second <= 0.5 * 6 / first
+            station = httpx.get(f"{base}/stations/{station_id}")
+            assert station.status_code == 200 and station.json()["connection_state"] == "connected"
+            advance = httpx.post(f"{path}/advance", json={"request_id": str(uuid4())})
+            assert advance.status_code == 409
+            if finish_requested:
+                finish_id = str(uuid4())
+                finish = httpx.post(f"{path}/finish", json={"request_id": finish_id})
+                assert finish.status_code == 202
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                response = httpx.get(path)
+                assert response.status_code == 200, response.text
+                view = response.json()
+                if view["stage"] == "finished":
+                    break
+                assert view["stage"] in {"initial_ready", "finishing"}, view
+                time.sleep(0.1)
+            assert view["stage"] == "finished", view
+            if finish_requested:
+                retry = httpx.post(f"{path}/finish", json={"request_id": finish_id})
+                assert retry.status_code == 202 and retry.json()["stage"] == "finished"
+            completed = httpx.get(f"{base}/sessions/{transaction_id}")
+            assert completed.status_code == 200, completed.text
+            assert completed.json()["state"] == "completed"
+            assert completed.json()["meter_stop_wh"] == 10007
+            assert simulator.wait(timeout=20) == 0, os.pread(output.fileno(), 65536, 0).decode()
+    finally:
+        if simulator is not None and simulator.poll() is None:
+            simulator.kill()
+            simulator.wait(timeout=10)
+        if gateway is not None:
+            stop_server(gateway)
+        stop_server(service)
+
+
+def test_missing_session_evidence_does_not_become_ready(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed gateway query cannot establish that the session is queryable."""
+    import asyncio
+    from datetime import UTC
+
+    from app import staged_simulator
+    from app.simulator_control import RunControl, Stage
+
+    control = RunControl(run_id=uuid4(), station_id=uuid4(), connector_id=1)
+    control.bind_session(station_id=control.station_id, connector_id=1, transaction_id=42)
+    monkeypatch.setattr(staged_simulator, "EVIDENCE_TIMEOUT_SECONDS", 0.05)
+
+    def unavailable(request: httpx.Request) -> httpx.Response:
+        """Reject the session query at the gateway boundary."""
+        return httpx.Response(status_code=503, request=request)
+
+    async def check() -> bool:
+        """Attempt to retrieve the evidence from an unavailable gateway."""
+        async with httpx.AsyncClient(
+            base_url="http://gateway", transport=httpx.MockTransport(unavailable)
+        ) as client:
+            return await staged_simulator.wait_for_session(
+                client, control, 42, [(datetime.now(UTC), 10000)]
+            )
+
+    assert asyncio.run(check()) is False
+    assert control.view().stage == Stage.STARTING

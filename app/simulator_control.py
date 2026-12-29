@@ -20,6 +20,7 @@ class Stage(StrEnum):
     FINISHING = "finishing"
     FINISHED = "finished"
     FAILED = "failed"
+    FAILED_WITH_STOP = "failed_with_stop"
     STOP_FAILED = "stop_failed"
     OUTCOME_UNKNOWN = "outcome_unknown"
 
@@ -106,9 +107,11 @@ class RunControl:
             (Stage.ADVANCE_OUTCOME_UNKNOWN, Stage.RECOVERY_READY),
             (Stage.ADVANCE_OUTCOME_UNKNOWN, Stage.FAILED),
             (Stage.FINISHING, Stage.FINISHED),
+            (Stage.FINISHING, Stage.FAILED_WITH_STOP),
             (Stage.FINISHING, Stage.STOP_FAILED),
             (Stage.FINISHING, Stage.OUTCOME_UNKNOWN),
             (Stage.OUTCOME_UNKNOWN, Stage.FINISHED),
+            (Stage.OUTCOME_UNKNOWN, Stage.FAILED_WITH_STOP),
             (Stage.OUTCOME_UNKNOWN, Stage.STOP_FAILED),
             (Stage.STARTING, Stage.FAILED),
             (Stage.INITIAL_READY, Stage.FAILED),
@@ -120,6 +123,10 @@ class RunControl:
                 raise ValueError("invalid run transition")
             if target == Stage.INITIAL_READY and self._transaction_id is None:
                 raise ValueError("session must be identified before initial readiness")
+            if target == Stage.FINISHED and self._failure_detail is not None:
+                raise ValueError("failed scenario cannot be marked finished")
+            if target == Stage.FAILED_WITH_STOP and self._failure_detail is None:
+                raise ValueError("scenario failure is required")
             if target in {Stage.FAILED, Stage.STOP_FAILED}:
                 if failure_detail is None or not failure_detail.strip():
                     raise ValueError("failure detail is required")
@@ -161,7 +168,9 @@ class RunControl:
             return self._snapshot()
 
 
-def create_control_app(control: RunControl) -> FastAPI:
+def create_control_app(
+    control: RunControl, advance_enabled: bool = True, finish_after_failure: bool = True
+) -> FastAPI:
     """Expose the state of one run without adding routes to the gateway."""
     app = FastAPI()
 
@@ -180,6 +189,8 @@ def create_control_app(control: RunControl) -> FastAPI:
     async def advance(run_id: UUID, request: ControlRequest) -> RunView:
         """Request the next stage or reconcile a previously accepted request."""
         require_run(run_id)
+        if not advance_enabled:
+            raise HTTPException(status_code=409, detail="advance is not available")
         try:
             return control.request_advance(request_id=request.request_id)
         except ValueError as exc:
@@ -189,6 +200,8 @@ def create_control_app(control: RunControl) -> FastAPI:
     async def finish(run_id: UUID, request: ControlRequest) -> RunView:
         """Request a stop or reconcile a previously accepted finish request."""
         require_run(run_id)
+        if not finish_after_failure and control.view().stage == Stage.FAILED:
+            raise HTTPException(status_code=409, detail="finish is not available")
         try:
             return control.request_finish(request_id=request.request_id)
         except ValueError as exc:

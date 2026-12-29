@@ -175,7 +175,7 @@ The simulator uses connector `1` by default. When reusing a station, ensure that
 
 If `DEMO` already exists, query it with `curl -fsS 'http://localhost:8000/charging-tags?id_tag=DEMO'`. If it is active, skip its creation. Otherwise, use its returned `version` as `expected_version` in the identifier command above to activate it.
 
-### Investigation scenarios
+### Diagnosis scenarios
 
 With the services running and `DEMO` active, use a registered connector without an active session. Replace `demo-1` with your station identity.
 
@@ -195,9 +195,9 @@ docker compose run --rm app python -m app.simulator \
   --ocpp-identity demo-1 --session --slowdown --hold 0
 ```
 
-The simulator sends 10,000, 10,006 and 10,007 Wh approximately three seconds apart. It prints `Investigation ready: transaction <id>` when acknowledged readings show the later average rate is at most half the earlier rate, based on actual timestamps. Setup fails if the threshold is not met. The readings do not establish the cause.
+The simulator sends 10,000, 10,006 and 10,007 Wh approximately three seconds apart. It prints `Diagnosis ready: transaction <id>` when acknowledged readings show the later average rate is at most half the earlier rate, based on actual timestamps. Setup fails if the threshold is not met. The readings do not establish the cause.
 
-The charger stays connected and the session active for two minutes, then sends a stop. Change the window with `--investigation-seconds`. An interruption or setup failure can leave the session active without a stop.
+The charger stays connected and the session active for two minutes, then sends a stop. Change the window with `--diagnosis-seconds`. An interruption or setup failure can leave the session active without a stop.
 
 **Inspect and repeat**
 
@@ -208,6 +208,34 @@ curl -fsS 'http://localhost:8000/stations/REPLACE_WITH_STATION_ID/sessions?state
 ```
 
 Activity is asynchronous and limited to 100 events; an absent event may be delayed or outside the limit. To repeat after a session remains active, use a new station or another registered connector. Existing records remain in place.
+
+**Staged slowdown**
+
+Run the slowdown with a local control API to inspect its state and request a stop. Use a registered station and connector `1` without an active session. Replace the station ID and OCPP identity with your station's values:
+
+```sh
+docker compose run --rm -p 127.0.0.1:8003:8003 app \
+  python -m app.staged_simulator --station-id REPLACE_WITH_STATION_ID \
+  --ocpp-identity demo-1
+```
+
+In another terminal, replace `RUN_ID` with the ID printed by the simulator:
+
+```sh
+curl -fsS http://localhost:8003/runs/RUN_ID
+```
+
+When the state is `initial_ready`, the slowdown readings are available through the session API. The simulator stops after two minutes by default; change this with `--diagnosis-seconds` or request an earlier stop:
+
+```sh
+curl -fsS -X POST http://localhost:8003/runs/RUN_ID/finish \
+  -H 'Content-Type: application/json' \
+  -d '{"request_id":"00000000-0000-4000-8000-000000000001"}'
+```
+
+Use a new request ID for each run and reuse it when retrying the same request. The state becomes `finished` when the simulator verifies the completed session, or `outcome_unknown` if it cannot verify the stop. A deauthorized start remains a failed scenario even if stopped.
+
+The unauthenticated control API is for local use and remains available for 10 seconds after the run ends. Its state is lost on restart. Advancing is not available yet, and an interruption or setup failure can leave a session active.
 
 ## Scope and limitations
 

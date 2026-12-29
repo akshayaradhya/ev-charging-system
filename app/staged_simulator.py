@@ -1,0 +1,378 @@
+"""Run one staged slowdown with a local, simulation-scoped control endpoint."""
+
+import argparse
+import asyncio
+import logging
+import math
+import socket
+from datetime import UTC, datetime
+from uuid import UUID, uuid4
+
+import httpx
+import uvicorn
+import websockets
+from ocpp.exceptions import (
+    OCPPError,
+    PropertyConstraintViolationError,
+    UnknownCallErrorCodeError,
+    ValidationError,
+)
+from ocpp.v16 import ChargePoint, call, call_result
+from ocpp.v16.enums import (
+    AuthorizationStatus,
+    ChargePointErrorCode,
+    ChargePointStatus,
+    RegistrationStatus,
+)
+from websockets.exceptions import ConnectionClosed
+from websockets.typing import Subprotocol
+
+from app.sessions.models import SessionObservation
+from app.simulator import (
+    DEFAULT_DIAGNOSIS_SECONDS,
+    SLOWDOWN_INTERVAL_SECONDS,
+    SLOWDOWN_METER_VALUES_WH,
+    send_reading,
+    slowdown_is_sufficient,
+)
+from app.simulator_control import RunControl, Stage, create_control_app
+from app.stations.models import StationObservation
+from common.logging import configure_logging, log_event
+
+logger: logging.Logger = logging.getLogger("ev.staged_simulator")
+EVIDENCE_TIMEOUT_SECONDS: float = 8
+CONTROL_RESULT_SECONDS: float = 10
+STOP_RESPONSE_TIMEOUT_SECONDS: float = 10
+
+
+async def station_matches(
+    client: httpx.AsyncClient, station_id: UUID, ocpp_identity: str, connector: int
+) -> None:
+    """Check that the requested control identity refers to the intended charger."""
+    response = await client.get(f"/stations/{station_id}")
+    response.raise_for_status()
+    station = StationObservation.model_validate_json(response.content)
+    if (
+        station.id != station_id
+        or station.ocpp_identity != ocpp_identity
+        or connector not in {item.connector_id for item in station.connectors}
+    ):
+        raise ValueError("station identity or connector does not match registration")
+
+
+async def wait_for_session(
+    client: httpx.AsyncClient,
+    control: RunControl,
+    transaction_id: int,
+    readings: list[tuple[datetime, int]],
+    stopped_at: datetime | None = None,
+    meter_stop_wh: int | None = None,
+) -> bool:
+    """Poll the gateway for the exact session evidence within a bounded interval."""
+    deadline = asyncio.get_running_loop().time() + EVIDENCE_TIMEOUT_SECONDS
+    while asyncio.get_running_loop().time() < deadline:
+        try:
+            response = await client.get(f"/sessions/{transaction_id}")
+            response.raise_for_status()
+            session = SessionObservation.model_validate_json(response.content)
+            recorded = [(item.observed_at, item.energy_wh) for item in session.readings]
+            matches = (
+                session.station_id == control.station_id
+                and session.connector_id == control.connector_id
+                and session.transaction_id == transaction_id
+                and recorded == readings
+            )
+            if stopped_at is None:
+                matches = matches and session.state == "active" and session.stopped_at is None
+            else:
+                matches = (
+                    matches
+                    and session.state == "completed"
+                    and session.stopped_at == stopped_at
+                    and meter_stop_wh is not None
+                    and session.meter_stop_wh == meter_stop_wh
+                )
+            if matches:
+                return True
+        except (httpx.HTTPError, ValueError):
+            pass
+        await asyncio.sleep(0.2)
+    return False
+
+
+async def finish_session(
+    charger: ChargePoint,
+    client: httpx.AsyncClient,
+    control: RunControl,
+    transaction_id: int,
+    readings: list[tuple[datetime, int]],
+    meter_stop_wh: int,
+    reason: str | None = None,
+) -> None:
+    """Send a stop and reconcile its outcome against the recorded session."""
+    stopped_at = datetime.now(UTC)
+    rejected = False
+    try:
+        response = await asyncio.wait_for(
+            charger.call(
+                call.StopTransaction(
+                    transaction_id=transaction_id,
+                    meter_stop=meter_stop_wh,
+                    timestamp=stopped_at.isoformat(),
+                    reason=reason,
+                ),
+                suppress=False,
+            ),
+            timeout=STOP_RESPONSE_TIMEOUT_SECONDS,
+        )
+        if not isinstance(response, call_result.StopTransaction):
+            log_event(
+                logger,
+                logging.WARNING,
+                "simulator.stop_response_unconfirmed",
+                reason="invalid_response",
+            )
+    except PropertyConstraintViolationError:
+        rejected = True
+    except (
+        TimeoutError,
+        OSError,
+        ConnectionClosed,
+        OCPPError,
+        ValidationError,
+        UnknownCallErrorCodeError,
+    ) as exc:
+        log_event(
+            logger,
+            logging.WARNING,
+            "simulator.stop_response_unconfirmed",
+            reason=type(exc).__name__,
+        )
+    finally:
+        if await wait_for_session(
+            client, control, transaction_id, readings, stopped_at, meter_stop_wh
+        ):
+            target = Stage.FAILED_WITH_STOP if control.view().failure_detail else Stage.FINISHED
+            control.transition(expected=Stage.FINISHING, target=target)
+        elif rejected:
+            control.transition(
+                expected=Stage.FINISHING, target=Stage.STOP_FAILED, failure_detail="stop rejected"
+            )
+        else:
+            control.transition(expected=Stage.FINISHING, target=Stage.OUTCOME_UNKNOWN)
+
+
+async def run_slowdown_scenario(
+    control: RunControl,
+    client: httpx.AsyncClient,
+    url: str,
+    ocpp_identity: str,
+    id_tag: str,
+    diagnosis_seconds: float,
+) -> None:
+    """Create and hold a queryable slowdown, then attempt and verify a stop."""
+    try:
+        await station_matches(client, control.station_id, ocpp_identity, control.connector_id)
+        async with websockets.connect(
+            uri=f"{url.rstrip('/')}/{ocpp_identity}", subprotocols=[Subprotocol("ocpp1.6")]
+        ) as connection:
+            charger = ChargePoint(id=ocpp_identity, connection=connection)
+            reader: asyncio.Task[None] = asyncio.create_task(charger.start())
+            try:
+                boot = await charger.call(
+                    call.BootNotification(
+                        charge_point_vendor="Demo", charge_point_model="Simulator"
+                    ),
+                    suppress=False,
+                )
+                if (
+                    not isinstance(boot, call_result.BootNotification)
+                    or boot.status != RegistrationStatus.accepted.value
+                ):
+                    raise RuntimeError("boot was not accepted")
+                await charger.call(
+                    call.StatusNotification(
+                        connector_id=control.connector_id,
+                        error_code=ChargePointErrorCode.no_error,
+                        status=ChargePointStatus.available,
+                    ),
+                    suppress=False,
+                )
+                authorization = await charger.call(call.Authorize(id_tag=id_tag), suppress=False)
+                if (
+                    not isinstance(authorization, call_result.Authorize)
+                    or authorization.id_tag_info["status"] != AuthorizationStatus.accepted.value
+                ):
+                    raise RuntimeError("charging identifier was not authorized")
+                try:
+                    start = await charger.call(
+                        call.StartTransaction(
+                            connector_id=control.connector_id,
+                            id_tag=id_tag,
+                            meter_start=SLOWDOWN_METER_VALUES_WH[0],
+                            timestamp=datetime.now(UTC).isoformat(),
+                        ),
+                        suppress=False,
+                    )
+                except PropertyConstraintViolationError:
+                    control.transition(
+                        expected=Stage.STARTING,
+                        target=Stage.FAILED,
+                        failure_detail="session start rejected",
+                    )
+                    return
+                except Exception:
+                    control.transition(expected=Stage.STARTING, target=Stage.START_OUTCOME_UNKNOWN)
+                    return
+                if not isinstance(start, call_result.StartTransaction):
+                    control.transition(expected=Stage.STARTING, target=Stage.START_OUTCOME_UNKNOWN)
+                    return
+                transaction_id: int = start.transaction_id
+                control.bind_session(station_id=control.station_id, connector_id=control.connector_id, transaction_id=transaction_id)
+                if start.id_tag_info["status"] != AuthorizationStatus.accepted.value:
+                    control.transition(
+                        expected=Stage.STARTING,
+                        target=Stage.FAILED,
+                        failure_detail="transaction was not authorized",
+                    )
+                    control.request_finish(request_id=uuid4())
+                    await finish_session(
+                        charger=charger,
+                        client=client,
+                        control=control,
+                        transaction_id=transaction_id,
+                        readings=[],
+                        meter_stop_wh=SLOWDOWN_METER_VALUES_WH[0],
+                        reason="DeAuthorized",
+                    )
+                    return
+                readings: list[tuple[datetime, int]] = []
+                for index, energy_wh in enumerate(SLOWDOWN_METER_VALUES_WH):
+                    if index:
+                        await asyncio.sleep(SLOWDOWN_INTERVAL_SECONDS)
+                    observed_at = datetime.now(UTC)
+                    await send_reading(
+                        charger=charger,
+                        connector=control.connector_id,
+                        transaction_id=transaction_id,
+                        energy_wh=energy_wh,
+                        observed_at=observed_at.isoformat(),
+                    )
+                    readings.append((observed_at, energy_wh))
+                if not slowdown_is_sufficient(readings):
+                    raise RuntimeError("actual reading intervals do not establish a slowdown")
+                if not await wait_for_session(client, control, transaction_id, readings):
+                    raise RuntimeError("session readings were not observed before the deadline")
+                if reader.done():
+                    raise RuntimeError("charger disconnected before readiness")
+                control.transition(expected=Stage.STARTING, target=Stage.INITIAL_READY)
+                print(f"Diagnosis ready: transaction {transaction_id}", flush=True)
+                deadline = asyncio.get_running_loop().time() + diagnosis_seconds
+                while control.view().stage == Stage.INITIAL_READY:
+                    if reader.done():
+                        raise RuntimeError("charger disconnected during diagnosis")
+                    if asyncio.get_running_loop().time() >= deadline:
+                        control.request_finish(request_id=uuid4())
+                        break
+                    await asyncio.sleep(0.1)
+                if control.view().stage != Stage.FINISHING:
+                    raise RuntimeError("run ended before a stop was requested")
+                await finish_session(
+                    charger=charger,
+                    client=client,
+                    control=control,
+                    transaction_id=transaction_id,
+                    readings=readings,
+                    meter_stop_wh=readings[-1][1],
+                )
+            finally:
+                reader.cancel()
+                await asyncio.gather(reader, return_exceptions=True)
+    except Exception:
+        stage = control.view().stage
+        if stage in {Stage.STARTING, Stage.INITIAL_READY}:
+            control.transition(
+                expected=stage, target=Stage.FAILED, failure_detail="simulation failed"
+            )
+        else:
+            raise
+
+
+async def run(
+    station_id: UUID,
+    connector: int,
+    ocpp_identity: str,
+    id_tag: str,
+    url: str,
+    gateway_url: str,
+    control_host: str,
+    control_port: int,
+    diagnosis_seconds: float,
+) -> None:
+    """Serve control requests for one bounded simulator run."""
+    control = RunControl(run_id=uuid4(), station_id=station_id, connector_id=connector)
+    app = create_control_app(control, advance_enabled=False, finish_after_failure=False)
+    control_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    control_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    control_socket.bind((control_host, control_port))
+    control_socket.listen(128)
+    control_socket.setblocking(False)
+    server = uvicorn.Server(uvicorn.Config(app, log_level="warning", lifespan="off"))
+    server_task = asyncio.create_task(server.serve(sockets=[control_socket]))
+    try:
+        while not server.started:
+            if server_task.done():
+                await server_task
+                raise RuntimeError("control endpoint did not start")
+            await asyncio.sleep(0.05)
+        print(f"Run ID: {control.run_id}", flush=True)
+        print(f"Control port: {control_port}", flush=True)
+        async with httpx.AsyncClient(base_url=gateway_url, timeout=2) as client:
+            await run_slowdown_scenario(
+                control, client, url, ocpp_identity, id_tag, diagnosis_seconds
+            )
+        print(f"Run state: {control.view().stage.value}", flush=True)
+        await asyncio.sleep(CONTROL_RESULT_SECONDS)
+    finally:
+        server.should_exit = True
+        await server_task
+        control_socket.close()
+    if control.view().stage != Stage.FINISHED:
+        raise RuntimeError(f"run ended in state {control.view().stage.value}")
+
+
+def main() -> None:
+    """Parse a staged slowdown run's control and charger settings."""
+    configure_logging()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--station-id", type=UUID, required=True)
+    parser.add_argument("--ocpp-identity", required=True)
+    parser.add_argument("--connector", type=int, default=1)
+    parser.add_argument("--id-tag", default="DEMO")
+    parser.add_argument("--url", default="ws://app:8000/ocpp")
+    parser.add_argument("--gateway-url", default="http://app:8000")
+    parser.add_argument("--control-host", default="0.0.0.0")
+    parser.add_argument("--control-port", type=int, default=8003)
+    parser.add_argument("--diagnosis-seconds", type=float, default=DEFAULT_DIAGNOSIS_SECONDS)
+    args = parser.parse_args()
+    if args.connector <= 0 or not 1 <= args.control_port <= 65535:
+        parser.error("connector and control port must be positive and the port at most 65535")
+    if not math.isfinite(args.diagnosis_seconds) or args.diagnosis_seconds <= 0:
+        parser.error("diagnosis window must be positive and finite")
+    asyncio.run(
+        run(
+            station_id=args.station_id,
+            connector=args.connector,
+            ocpp_identity=args.ocpp_identity,
+            id_tag=args.id_tag,
+            url=args.url,
+            gateway_url=args.gateway_url,
+            control_host=args.control_host,
+            control_port=args.control_port,
+            diagnosis_seconds=args.diagnosis_seconds,
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()

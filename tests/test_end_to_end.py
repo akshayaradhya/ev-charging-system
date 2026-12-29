@@ -464,7 +464,7 @@ def test_multiple_ocpp_readings_are_available_in_session(isolated_database: str)
 
 
 @pytest.mark.parametrize("interrupted", [False, True])
-def test_slowdown_investigation_window(isolated_database: str, interrupted: bool) -> None:
+def test_slowdown_diagnosis_window(isolated_database: str, interrupted: bool) -> None:
     """Expose a measured slowdown while connected and handle each termination path."""
     gateway_port: int = free_port()
     session_port: int = free_port()
@@ -495,7 +495,7 @@ def test_slowdown_investigation_window(isolated_database: str, interrupted: bool
                     identity,
                     "--session",
                     "--slowdown",
-                    "--investigation-seconds",
+                    "--diagnosis-seconds",
                     "30",
                     "--hold",
                     "0",
@@ -508,9 +508,9 @@ def test_slowdown_investigation_window(isolated_database: str, interrupted: bool
             while time.monotonic() < deadline:
                 text: str = os.pread(output.fileno(), 65_536, 0).decode()
                 for line in text.splitlines(keepends=True):
-                    if line.endswith("\n") and line.startswith("Investigation ready: transaction "):
+                    if line.endswith("\n") and line.startswith("Diagnosis ready: transaction "):
                         transaction_id = int(
-                            line.removeprefix("Investigation ready: transaction ").strip()
+                            line.removeprefix("Diagnosis ready: transaction ").strip()
                         )
                         break
                 if transaction_id is not None:
