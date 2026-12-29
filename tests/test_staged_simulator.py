@@ -18,9 +18,11 @@ from app.simulator_control import RunControl, Stage
 from tests.test_end_to_end import free_port, start_server, stop_server
 
 
-@pytest.mark.parametrize("finish_requested", [True, False])
+@pytest.mark.parametrize(
+    ("finish_requested", "advance_requested"), [(True, False), (False, False), (True, True)]
+)
 def test_staged_slowdown_finishes_after_request_or_timeout(
-    isolated_database: str, finish_requested: bool
+    isolated_database: str, finish_requested: bool, advance_requested: bool
 ) -> None:
     """Expose queryable evidence while connected, then verify the recorded stop."""
     gateway_port, session_port, control_port = free_port(), free_port(), free_port()
@@ -105,8 +107,40 @@ def test_staged_slowdown_finishes_after_request_or_timeout(
             assert first > 0 and second > 0 and 1 / second <= 0.5 * 6 / first
             station = httpx.get(f"{base}/stations/{station_id}")
             assert station.status_code == 200 and station.json()["connection_state"] == "connected"
-            advance = httpx.post(f"{path}/advance", json={"request_id": str(uuid4())})
-            assert advance.status_code == 409
+            final_meter = 10007
+            if advance_requested:
+                advance_id = str(uuid4())
+                advance = httpx.post(f"{path}/advance", json={"request_id": advance_id})
+                assert advance.status_code == 202
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    view = httpx.get(path).json()
+                    if view["stage"] == "recovery_ready":
+                        break
+                    assert view["stage"] == "advancing", view
+                    time.sleep(0.1)
+                assert view["stage"] == "recovery_ready", view
+                retry = httpx.post(f"{path}/advance", json={"request_id": advance_id})
+                assert retry.status_code == 202 and retry.json()["stage"] == "recovery_ready"
+                assert (
+                    httpx.post(f"{path}/advance", json={"request_id": str(uuid4())}).status_code
+                    == 409
+                )
+                session = httpx.get(f"{base}/sessions/{transaction_id}").json()
+                assert session["state"] == "active"
+                assert [reading["energy_wh"] for reading in session["readings"]] == [
+                    10000,
+                    10006,
+                    10007,
+                    10007,
+                    10019,
+                ]
+                observed = [
+                    datetime.fromisoformat(item["observed_at"]) for item in session["readings"]
+                ]
+                recovery = (observed[4] - observed[3]).total_seconds()
+                assert recovery > 0 and 12 / recovery >= 0.75 * 6 / first
+                final_meter = 10019
             if finish_requested:
                 finish_id = str(uuid4())
                 finish = httpx.post(f"{path}/finish", json={"request_id": finish_id})
@@ -118,7 +152,7 @@ def test_staged_slowdown_finishes_after_request_or_timeout(
                 view = response.json()
                 if view["stage"] == "finished":
                     break
-                assert view["stage"] in {"initial_ready", "finishing"}, view
+                assert view["stage"] in {"initial_ready", "recovery_ready", "finishing"}, view
                 time.sleep(0.1)
             assert view["stage"] == "finished", view
             if finish_requested:
@@ -127,7 +161,7 @@ def test_staged_slowdown_finishes_after_request_or_timeout(
             completed = httpx.get(f"{base}/sessions/{transaction_id}")
             assert completed.status_code == 200, completed.text
             assert completed.json()["state"] == "completed"
-            assert completed.json()["meter_stop_wh"] == 10007
+            assert completed.json()["meter_stop_wh"] == final_meter
             assert simulator.wait(timeout=20) == 0, os.pread(output.fileno(), 65536, 0).decode()
     finally:
         if simulator is not None and simulator.poll() is None:

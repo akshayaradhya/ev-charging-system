@@ -225,17 +225,27 @@ In another terminal, replace `RUN_ID` with the ID printed by the simulator:
 curl -fsS http://localhost:8003/runs/RUN_ID
 ```
 
-When the state is `initial_ready`, the slowdown readings are available through the session API. The simulator stops after two minutes by default; change this with `--diagnosis-seconds` or request an earlier stop:
+When the state is `initial_ready`, the slowdown readings are available through the session API. Request recovery with a UUID as the request ID:
 
 ```sh
-curl -fsS -X POST http://localhost:8003/runs/RUN_ID/finish \
+curl -fsS -X POST http://localhost:8003/runs/RUN_ID/advance \
   -H 'Content-Type: application/json' \
   -d '{"request_id":"00000000-0000-4000-8000-000000000001"}'
 ```
 
+The simulator sends two more readings, 10,007 and 10,019 Wh. It sets `recovery_ready` when the readings are queryable and their average rate is at least 75% of the initial rate, using actual timestamps. An unverified reading leaves the run in `advance_outcome_unknown`; it is not sent again. The readings do not establish a cause or guarantee lasting recovery.
+
+The simulator stops after two minutes at either ready stage by default; change this with `--diagnosis-seconds` or request an earlier stop with a different UUID:
+
+```sh
+curl -fsS -X POST http://localhost:8003/runs/RUN_ID/finish \
+  -H 'Content-Type: application/json' \
+  -d '{"request_id":"00000000-0000-4000-8000-000000000002"}'
+```
+
 Use a new request ID for each run and reuse it when retrying the same request. The state becomes `finished` when the simulator verifies the completed session, or `outcome_unknown` if it cannot verify the stop. A deauthorized start remains a failed scenario even if stopped.
 
-The unauthenticated control API is for local use and remains available for 10 seconds after the run ends. Its state is lost on restart. Advancing is not available yet, and an interruption or setup failure can leave a session active.
+The unauthenticated control API is for local use and remains available for 10 seconds after the run ends. Its state is lost on restart. An interruption, setup failure or uncertain advance can leave a session active.
 
 ## Scope and limitations
 

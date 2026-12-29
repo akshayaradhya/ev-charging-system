@@ -43,6 +43,100 @@ logger: logging.Logger = logging.getLogger("ev.staged_simulator")
 EVIDENCE_TIMEOUT_SECONDS: float = 8
 CONTROL_RESULT_SECONDS: float = 10
 STOP_RESPONSE_TIMEOUT_SECONDS: float = 10
+RECOVERY_METER_VALUES_WH: tuple[int, int] = (10_007, 10_019)
+RECOVERY_MIN_RATE_RATIO: float = 0.75
+READING_RESPONSE_TIMEOUT_SECONDS: float = 10
+
+
+def recovery_is_sufficient(readings: list[tuple[datetime, int]]) -> bool:
+    """Compare the recovery interval with the initial interval using device times."""
+    if len(readings) != 5:
+        return False
+    (first_at, first_wh), (second_at, second_wh) = readings[:2]
+    (recovery_start_at, recovery_start_wh), (recovery_end_at, recovery_end_wh) = readings[-2:]
+    initial_seconds = (second_at - first_at).total_seconds()
+    recovery_seconds = (recovery_end_at - recovery_start_at).total_seconds()
+    initial_energy = second_wh - first_wh
+    recovery_energy = recovery_end_wh - recovery_start_wh
+    return (
+        initial_seconds > 0
+        and recovery_seconds > 0
+        and initial_energy > 0
+        and recovery_energy >= 0
+        and recovery_energy / recovery_seconds
+        >= RECOVERY_MIN_RATE_RATIO * initial_energy / initial_seconds
+    )
+
+
+async def advance_to_recovery(
+    charger: ChargePoint,
+    reader: asyncio.Task[None],
+    client: httpx.AsyncClient,
+    control: RunControl,
+    transaction_id: int,
+    readings: list[tuple[datetime, int]],
+) -> bool:
+    """Send and verify each recovery reading without repeating an uncertain request."""
+    for index, energy_wh in enumerate(RECOVERY_METER_VALUES_WH):
+        if index:
+            await asyncio.sleep(SLOWDOWN_INTERVAL_SECONDS)
+        observed_at = datetime.now(UTC)
+        try:
+            await asyncio.wait_for(
+                send_reading(
+                    charger=charger,
+                    connector=control.connector_id,
+                    transaction_id=transaction_id,
+                    energy_wh=energy_wh,
+                    observed_at=observed_at.isoformat(),
+                ),
+                timeout=READING_RESPONSE_TIMEOUT_SECONDS,
+            )
+        except PropertyConstraintViolationError:
+            control.transition(
+                expected=Stage.ADVANCING,
+                target=Stage.FAILED,
+                failure_detail="recovery reading rejected",
+            )
+            return False
+        except (
+            TimeoutError,
+            OSError,
+            ConnectionClosed,
+            OCPPError,
+            ValidationError,
+            UnknownCallErrorCodeError,
+            RuntimeError,
+        ) as exc:
+            log_event(
+                logger,
+                logging.WARNING,
+                "simulator.reading_response_unconfirmed",
+                reason=type(exc).__name__,
+            )
+        except Exception:
+            control.transition(expected=Stage.ADVANCING, target=Stage.ADVANCE_OUTCOME_UNKNOWN)
+            raise
+        readings.append((observed_at, energy_wh))
+        if not await wait_for_session(client, control, transaction_id, readings):
+            control.transition(expected=Stage.ADVANCING, target=Stage.ADVANCE_OUTCOME_UNKNOWN)
+            return False
+    if not recovery_is_sufficient(readings):
+        control.transition(
+            expected=Stage.ADVANCING,
+            target=Stage.FAILED,
+            failure_detail="recovery rate did not meet threshold",
+        )
+        return False
+    if reader.done():
+        control.transition(
+            expected=Stage.ADVANCING,
+            target=Stage.FAILED,
+            failure_detail="charger disconnected before recovery readiness",
+        )
+        return False
+    control.transition(expected=Stage.ADVANCING, target=Stage.RECOVERY_READY)
+    return True
 
 
 async def station_matches(
@@ -272,12 +366,27 @@ async def run_slowdown_scenario(
                 control.transition(expected=Stage.STARTING, target=Stage.INITIAL_READY)
                 print(f"Diagnosis ready: transaction {transaction_id}", flush=True)
                 deadline = asyncio.get_running_loop().time() + diagnosis_seconds
-                while control.view().stage == Stage.INITIAL_READY:
+                while control.view().stage in {
+                    Stage.INITIAL_READY,
+                    Stage.RECOVERY_READY,
+                    Stage.ADVANCING,
+                }:
+                    if control.view().stage == Stage.ADVANCING:
+                        if not await advance_to_recovery(
+                            charger, reader, client, control, transaction_id, readings
+                        ):
+                            return
+                        deadline = asyncio.get_running_loop().time() + diagnosis_seconds
+                        continue
                     if reader.done():
                         raise RuntimeError("charger disconnected during diagnosis")
                     if asyncio.get_running_loop().time() >= deadline:
-                        control.request_finish(request_id=uuid4())
-                        break
+                        try:
+                            control.request_finish(request_id=uuid4())
+                        except ValueError:
+                            if control.view().stage not in {Stage.ADVANCING, Stage.FINISHING}:
+                                raise
+                        continue
                     await asyncio.sleep(0.1)
                 if control.view().stage != Stage.FINISHING:
                     raise RuntimeError("run ended before a stop was requested")
@@ -294,7 +403,7 @@ async def run_slowdown_scenario(
                 await asyncio.gather(reader, return_exceptions=True)
     except Exception:
         stage = control.view().stage
-        if stage in {Stage.STARTING, Stage.INITIAL_READY}:
+        if stage in {Stage.STARTING, Stage.INITIAL_READY, Stage.RECOVERY_READY}:
             control.transition(
                 expected=stage, target=Stage.FAILED, failure_detail="simulation failed"
             )
@@ -315,7 +424,7 @@ async def run(
 ) -> None:
     """Serve control requests for one bounded simulator run."""
     control = RunControl(run_id=uuid4(), station_id=station_id, connector_id=connector)
-    app = create_control_app(control, advance_enabled=False, finish_after_failure=False)
+    app = create_control_app(control, advance_enabled=True, finish_after_failure=False)
     control_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     control_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     control_socket.bind((control_host, control_port))
@@ -331,12 +440,14 @@ async def run(
             await asyncio.sleep(0.05)
         print(f"Run ID: {control.run_id}", flush=True)
         print(f"Control port: {control_port}", flush=True)
-        async with httpx.AsyncClient(base_url=gateway_url, timeout=2) as client:
-            await run_slowdown_scenario(
-                control, client, url, ocpp_identity, id_tag, diagnosis_seconds
-            )
-        print(f"Run state: {control.view().stage.value}", flush=True)
-        await asyncio.sleep(CONTROL_RESULT_SECONDS)
+        try:
+            async with httpx.AsyncClient(base_url=gateway_url, timeout=2) as client:
+                await run_slowdown_scenario(
+                    control, client, url, ocpp_identity, id_tag, diagnosis_seconds
+                )
+        finally:
+            print(f"Run state: {control.view().stage.value}", flush=True)
+            await asyncio.sleep(CONTROL_RESULT_SECONDS)
     finally:
         server.should_exit = True
         await server_task
