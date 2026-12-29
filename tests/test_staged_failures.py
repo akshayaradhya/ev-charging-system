@@ -17,7 +17,7 @@ from websockets.legacy.server import WebSocketServerProtocol
 from websockets.typing import Subprotocol
 
 from app import staged_simulator
-from app.simulator_control import RunControl, Stage
+from app.simulator_control import RunControl, Stage, create_control_app
 from tests.test_end_to_end import free_port, start_server, stop_server
 
 
@@ -64,7 +64,7 @@ def test_staged_start_rejection_is_not_unknown(
     async def exercise() -> None:
         """Run the real charger against the occupied connector."""
         async with httpx.AsyncClient(base_url=base, timeout=2) as client:
-            await staged_simulator.run_slowdown_scenario(
+            await staged_simulator.run_profile(
                 control, client, base.replace("http://", "ws://") + "/ocpp", identity, "DEMO", 1
             )
 
@@ -75,6 +75,43 @@ def test_staged_start_rejection_is_not_unknown(
     sessions = httpx.get(f"{base}/stations/{station_id}/sessions?state=active")
     assert sessions.status_code == 200 and len(sessions.json()) == 1
     assert sessions.json()[0]["transaction_id"] == existing.json()["transaction_id"]
+
+
+def test_stable_profile_does_not_become_ready_when_rates_do_not_match(
+    staged_services: tuple[str, str, str, UUID], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed comparison cannot be presented as stable evidence."""
+    base, _, identity, station_id = staged_services
+    control = RunControl(run_id=uuid4(), station_id=station_id, connector_id=1)
+    monkeypatch.setattr(staged_simulator, "SLOWDOWN_INTERVAL_SECONDS", 0.2)
+    monkeypatch.setattr(staged_simulator, "rates_are_stable", lambda readings: False)
+
+    async def exercise() -> None:
+        """Run the stable profile against the gateway and session service."""
+        async with httpx.AsyncClient(base_url=base, timeout=2) as client:
+            await staged_simulator.run_profile(
+                control,
+                client,
+                base.replace("http://", "ws://") + "/ocpp",
+                identity,
+                "DEMO",
+                1,
+                staged_simulator.Profile.STABLE,
+            )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=create_control_app(control)),
+            base_url="http://control",
+        ) as client:
+            response = await client.get(f"/runs/{control.run_id}")
+            assert response.status_code == 200
+            assert response.json()["failure_detail"] == "profile rate did not meet criterion"
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=20))
+    view = control.view()
+    assert view.stage == Stage.FAILED
+    session = httpx.get(f"{base}/sessions/{view.transaction_id}")
+    assert session.status_code == 200 and session.json()["state"] == "active"
+    assert [item["energy_wh"] for item in session.json()["readings"]] == [10000, 10006, 10012]
 
 
 def test_staged_deauthorized_start_sends_stop(
@@ -112,7 +149,7 @@ def test_staged_deauthorized_start_sends_stop(
             proxy, "127.0.0.1", proxy_port, subprotocols=[Subprotocol("ocpp1.6")]
         ):
             async with httpx.AsyncClient(base_url=base, timeout=2) as client:
-                await staged_simulator.run_slowdown_scenario(
+                await staged_simulator.run_profile(
                     control, client, f"ws://127.0.0.1:{proxy_port}", identity, "DEMO", 1
                 )
 
@@ -163,7 +200,7 @@ def test_staged_lost_stop_response_is_reconciled(
         ):
             async with httpx.AsyncClient(base_url=base, timeout=2) as client:
                 task = asyncio.create_task(
-                    staged_simulator.run_slowdown_scenario(
+                    staged_simulator.run_profile(
                         control, client, f"ws://127.0.0.1:{proxy_port}", identity, "DEMO", 20
                     )
                 )
@@ -394,7 +431,7 @@ def test_unexpected_advance_error_keeps_unknown_result_available(
             reader.cancel()
             await asyncio.gather(reader, return_exceptions=True)
 
-    monkeypatch.setattr(staged_simulator, "run_slowdown_scenario", scenario)
+    monkeypatch.setattr(staged_simulator, "run_profile", scenario)
 
     async def exercise() -> None:
         """Read the unknown outcome through the real control endpoint."""

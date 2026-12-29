@@ -247,6 +247,10 @@ Use a new request ID for each run and reuse it when retrying the same request. T
 
 The unauthenticated control API is for local use and remains available for 10 seconds after the run ends. Its state is lost on restart. An interruption, setup failure or uncertain advance can leave a session active.
 
+**Stable comparison**
+
+Run the staged simulator command above with `--profile stable`. It sends 10,000, 10,006 and 10,012 Wh and reaches `initial_ready` when the readings are queryable and the second interval's average rate is 75%–125% of the first, using actual timestamps. This profile has no advance stage; finish it using the control API or wait for the timeout. The readings describe this simulation and do not establish a universal normal charging rate.
+
 ## Scope and limitations
 
 The system runs locally with simulated chargers and supports a subset of OCPP 1.6. Interoperability with independent chargers has not been verified. The APIs and charger connections lack production authentication and transport encryption, and the gateway supports a single process.

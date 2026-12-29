@@ -19,10 +19,16 @@ from tests.test_end_to_end import free_port, start_server, stop_server
 
 
 @pytest.mark.parametrize(
-    ("finish_requested", "advance_requested"), [(True, False), (False, False), (True, True)]
+    ("finish_requested", "advance_requested", "profile"),
+    [
+        (True, False, "slowdown"),
+        (False, False, "slowdown"),
+        (True, True, "slowdown"),
+        (True, False, "stable"),
+    ],
 )
-def test_staged_slowdown_finishes_after_request_or_timeout(
-    isolated_database: str, finish_requested: bool, advance_requested: bool
+def test_staged_profile_finishes_after_request_or_timeout(
+    isolated_database: str, finish_requested: bool, advance_requested: bool, profile: str
 ) -> None:
     """Expose queryable evidence while connected, then verify the recorded stop."""
     gateway_port, session_port, control_port = free_port(), free_port(), free_port()
@@ -59,6 +65,8 @@ def test_staged_slowdown_finishes_after_request_or_timeout(
                     str(control_port),
                     "--diagnosis-seconds",
                     "15",
+                    "--profile",
+                    profile,
                 ],
                 stdout=output,
                 stderr=subprocess.STDOUT,
@@ -94,20 +102,28 @@ def test_staged_slowdown_finishes_after_request_or_timeout(
             assert session_response.status_code == 200, session_response.text
             session = session_response.json()
             assert session["state"] == "active"
-            assert [reading["energy_wh"] for reading in session["readings"]] == [
-                10000,
-                10006,
-                10007,
-            ]
+            assert "profile" not in session
+            expected_readings = [10000, 10006, 10012 if profile == "stable" else 10007]
+            assert [reading["energy_wh"] for reading in session["readings"]] == expected_readings
             observed = [
                 datetime.fromisoformat(reading["observed_at"]) for reading in session["readings"]
             ]
             first = (observed[1] - observed[0]).total_seconds()
             second = (observed[2] - observed[1]).total_seconds()
-            assert first > 0 and second > 0 and 1 / second <= 0.5 * 6 / first
+            assert first > 0 and second > 0
+            if profile == "stable":
+                assert 0.75 * 6 / first <= 6 / second <= 1.25 * 6 / first
+                assert 6 / second > 0.5 * 6 / first
+                assert (
+                    httpx.post(f"{path}/advance", json={"request_id": str(uuid4())}).status_code
+                    == 409
+                )
+            else:
+                assert 1 / second <= 0.5 * 6 / first
             station = httpx.get(f"{base}/stations/{station_id}")
             assert station.status_code == 200 and station.json()["connection_state"] == "connected"
-            final_meter = 10007
+            assert "profile" not in station.json()
+            final_meter = expected_readings[-1]
             if advance_requested:
                 advance_id = str(uuid4())
                 advance = httpx.post(f"{path}/advance", json={"request_id": advance_id})
