@@ -50,6 +50,7 @@ READING_RESPONSE_TIMEOUT_SECONDS: float = 10
 STABLE_METER_VALUES_WH: tuple[int, int, int] = (10_000, 10_006, 10_012)
 STABLE_MIN_RATE_RATIO: float = 0.75
 STABLE_MAX_RATE_RATIO: float = 1.25
+SPARSE_METER_VALUES_WH: tuple[int, ...] = (10_000,)
 
 
 class Profile(StrEnum):
@@ -57,6 +58,7 @@ class Profile(StrEnum):
 
     SLOWDOWN = "slowdown"
     STABLE = "stable"
+    SPARSE = "sparse"
 
 
 def rates_are_stable(readings: list[tuple[datetime, int]]) -> bool:
@@ -381,11 +383,13 @@ async def run_profile(
                     )
                     return
                 readings: list[tuple[datetime, int]] = []
-                values = (
-                    STABLE_METER_VALUES_WH
-                    if profile == Profile.STABLE
-                    else SLOWDOWN_METER_VALUES_WH
-                )
+                values: tuple[int, ...]
+                if profile == Profile.SPARSE:
+                    values = SPARSE_METER_VALUES_WH
+                elif profile == Profile.STABLE:
+                    values = STABLE_METER_VALUES_WH
+                else:
+                    values = SLOWDOWN_METER_VALUES_WH
                 for index, energy_wh in enumerate(values):
                     if index:
                         await asyncio.sleep(SLOWDOWN_INTERVAL_SECONDS)
@@ -398,11 +402,11 @@ async def run_profile(
                         observed_at=observed_at.isoformat(),
                     )
                     readings.append((observed_at, energy_wh))
-                valid = (
-                    rates_are_stable(readings)
-                    if profile == Profile.STABLE
-                    else slowdown_is_sufficient(readings)
-                )
+                valid: bool = True
+                if profile == Profile.STABLE:
+                    valid = rates_are_stable(readings)
+                elif profile == Profile.SLOWDOWN:
+                    valid = slowdown_is_sufficient(readings)
                 if not valid:
                     control.transition(
                         expected=Stage.STARTING,
