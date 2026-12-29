@@ -228,7 +228,11 @@ async def run_slowdown_scenario(
                     control.transition(expected=Stage.STARTING, target=Stage.START_OUTCOME_UNKNOWN)
                     return
                 transaction_id: int = start.transaction_id
-                control.bind_session(station_id=control.station_id, connector_id=control.connector_id, transaction_id=transaction_id)
+                control.bind_session(
+                    station_id=control.station_id,
+                    connector_id=control.connector_id,
+                    transaction_id=transaction_id,
+                )
                 if start.id_tag_info["status"] != AuthorizationStatus.accepted.value:
                     control.transition(
                         expected=Stage.STARTING,

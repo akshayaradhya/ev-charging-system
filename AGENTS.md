@@ -13,6 +13,7 @@ Read the README, `pyproject.toml` and relevant implementation before making chan
 ## Implementation and verification
 
 - Use clear names, explicit types and concise descriptions for changed code. Use named arguments where they clarify calls, and constants or enums for repeated contract values. Name background processes by their role.
+- Keep imports at the top of the module, outside functions and classes.
 - Validate external and upstream data at boundaries. Keep `Any`, casts and suppressions narrow; do not weaken Ruff or strict mypy settings. Follow structured logging conventions and do not log credentials or raw payloads.
 - Add behavior-based tests for relevant boundaries, persistence, failures and concurrency. Use the isolated test database and broker. Run applicable checks from `.github/workflows/ci.yml`, include new packages in the checked paths, and report results and limitations.
 - Keep Compose, Kubernetes and documentation aligned with changed behavior. Use disposable environments for destructive tests and preserve user data.
