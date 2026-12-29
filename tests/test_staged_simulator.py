@@ -283,6 +283,8 @@ def test_successive_runs_keep_session_evidence_separate(isolated_database: str) 
                 assert [reading["energy_wh"] for reading in session["readings"]] == [10000]
                 sessions.append(session)
                 assert simulator.wait(timeout=20) == 0, os.pread(output.fileno(), 65536, 0).decode()
+                with pytest.raises(httpx.ConnectError):
+                    httpx.get(path)
         assert run_ids[0] != run_ids[1]
         assert sessions[0]["transaction_id"] != sessions[1]["transaction_id"]
         assert (
