@@ -195,6 +195,110 @@ def test_staged_profile_finishes_after_request_or_timeout(
         stop_server(service)
 
 
+def test_successive_runs_keep_session_evidence_separate(isolated_database: str) -> None:
+    """Two runs on one connector retain their own completed session and readings."""
+    gateway_port, session_port = free_port(), free_port()
+    base: str = f"http://127.0.0.1:{gateway_port}"
+    identity: str = f"repeat-{uuid4().hex}"
+    service = start_server(port=session_port, module="session_service.main:app")
+    gateway: subprocess.Popen[bytes] | None = None
+    simulator: subprocess.Popen[bytes] | None = None
+    sessions: list[dict[str, Any]] = []
+    run_ids: list[str] = []
+    try:
+        gateway = start_server(port=gateway_port, session_url=f"http://127.0.0.1:{session_port}")
+        registered = httpx.post(
+            f"{base}/stations", json={"ocpp_identity": identity, "connectors": [1]}
+        )
+        assert registered.status_code == 201, registered.text
+        station_id: str = registered.json()["id"]
+        for _ in range(2):
+            control_port: int = free_port()
+            with tempfile.TemporaryFile() as output:
+                simulator = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-m",
+                        "app.staged_simulator",
+                        "--station-id",
+                        station_id,
+                        "--ocpp-identity",
+                        identity,
+                        "--url",
+                        f"ws://127.0.0.1:{gateway_port}/ocpp",
+                        "--gateway-url",
+                        base,
+                        "--control-host",
+                        "127.0.0.1",
+                        "--control-port",
+                        str(control_port),
+                        "--diagnosis-seconds",
+                        "30",
+                        "--profile",
+                        "sparse",
+                    ],
+                    stdout=output,
+                    stderr=subprocess.STDOUT,
+                )
+                deadline: float = time.monotonic() + 45
+                run_id: str | None = None
+                while time.monotonic() < deadline:
+                    log: str = os.pread(output.fileno(), 65536, 0).decode()
+                    for line in log.splitlines():
+                        if line.startswith("Run ID: "):
+                            run_id = line.removeprefix("Run ID: ").strip()
+                    if run_id is not None:
+                        break
+                    assert simulator.poll() is None, log
+                    time.sleep(0.1)
+                assert run_id is not None, log
+                run_ids.append(run_id)
+                path: str = f"http://127.0.0.1:{control_port}/runs/{run_id}"
+                view: dict[str, Any] = {}
+                while time.monotonic() < deadline:
+                    response = httpx.get(path)
+                    assert response.status_code == 200, response.text
+                    view = response.json()
+                    if view["stage"] == "initial_ready":
+                        break
+                    assert view["stage"] == "starting", view
+                    assert simulator.poll() is None, os.pread(output.fileno(), 65536, 0).decode()
+                    time.sleep(0.1)
+                assert view["stage"] == "initial_ready", view
+                transaction_id: int = view["transaction_id"]
+                finish = httpx.post(f"{path}/finish", json={"request_id": str(uuid4())})
+                assert finish.status_code == 202, finish.text
+                while time.monotonic() < deadline:
+                    view = httpx.get(path).json()
+                    if view["stage"] == "finished":
+                        break
+                    assert view["stage"] == "finishing", view
+                    time.sleep(0.1)
+                assert view["stage"] == "finished", view
+                response = httpx.get(f"{base}/sessions/{transaction_id}")
+                assert response.status_code == 200, response.text
+                session: dict[str, Any] = response.json()
+                assert session["state"] == "completed"
+                assert session["station_id"] == station_id and session["connector_id"] == 1
+                assert [reading["energy_wh"] for reading in session["readings"]] == [10000]
+                sessions.append(session)
+                assert simulator.wait(timeout=20) == 0, os.pread(output.fileno(), 65536, 0).decode()
+        assert run_ids[0] != run_ids[1]
+        assert sessions[0]["transaction_id"] != sessions[1]["transaction_id"]
+        assert (
+            sessions[0]["readings"][0]["observed_at"] != sessions[1]["readings"][0]["observed_at"]
+        )
+        first = httpx.get(f"{base}/sessions/{sessions[0]['transaction_id']}")
+        assert first.status_code == 200 and first.json() == sessions[0]
+    finally:
+        if simulator is not None and simulator.poll() is None:
+            simulator.kill()
+            simulator.wait(timeout=10)
+        if gateway is not None:
+            stop_server(gateway)
+        stop_server(service)
+
+
 def test_missing_session_evidence_does_not_become_ready(monkeypatch: pytest.MonkeyPatch) -> None:
     """A failed gateway query cannot establish that the session is queryable."""
 

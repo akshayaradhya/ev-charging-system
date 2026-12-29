@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 import websockets
+from ocpp.exceptions import PropertyConstraintViolationError
 from ocpp.v16 import ChargePoint
 from websockets.legacy.server import WebSocketServerProtocol
 from websockets.typing import Subprotocol
@@ -310,6 +311,47 @@ def test_confirmed_cleanup_does_not_mark_failed_scenario_successful() -> None:
     assert view.failure_detail == "transaction not authorized"
 
 
+def test_rejected_automatic_stop_preserves_both_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the scenario failure and rejected stop visible in the control response."""
+    control = RunControl(run_id=uuid4(), station_id=uuid4(), connector_id=1)
+    control.bind_session(station_id=control.station_id, connector_id=1, transaction_id=42)
+    control.transition(
+        expected=Stage.STARTING,
+        target=Stage.FAILED,
+        failure_detail="transaction was not authorized",
+    )
+    control.request_finish(request_id=uuid4())
+    charger = Mock(spec=ChargePoint)
+    charger.call = AsyncMock(side_effect=PropertyConstraintViolationError())
+    monkeypatch.setattr(staged_simulator, "wait_for_session", AsyncMock(return_value=False))
+
+    async def exercise() -> None:
+        """Attempt the automatic stop and inspect the resulting control state."""
+        async with httpx.AsyncClient(base_url="http://gateway") as client:
+            await staged_simulator.finish_session(
+                charger=charger,
+                client=client,
+                control=control,
+                transaction_id=42,
+                readings=[],
+                meter_stop_wh=10000,
+                reason="DeAuthorized",
+            )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=create_control_app(control)),
+            base_url="http://control",
+        ) as client:
+            response = await client.get(f"/runs/{control.run_id}")
+            assert response.status_code == 200
+            view = response.json()
+            assert view["stage"] == "stop_failed"
+            assert view["failure_detail"] == "transaction was not authorized"
+            assert view["stop_failure_detail"] == "stop rejected"
+
+    asyncio.run(exercise())
+    charger.call.assert_awaited_once()
+
+
 def test_unexpected_stop_error_is_raised_after_reconciliation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -422,6 +464,13 @@ def test_disconnect_after_recovery_is_visible_through_control_api(
                             assert not task.done()
                             await asyncio.sleep(0.05)
                         assert view["failure_detail"] == "simulation failed"
+                        finish = await client.post(
+                            f"{path}/finish", json={"request_id": str(uuid4())}
+                        )
+                        assert finish.status_code == 409
+                        after_finish = (await client.get(path)).json()
+                        assert after_finish["stage"] == "failed"
+                        assert after_finish["finish_request_id"] is None
                         assert (
                             await client.get(f"{base}/sessions/{view['transaction_id']}")
                         ).json()["state"] == "active"

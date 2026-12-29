@@ -76,33 +76,6 @@ def test_stop_outcome_is_not_assumed() -> None:
     assert control.request_finish(request_id=request_id).stage == Stage.FINISHED
 
 
-def test_failed_run_can_request_cleanup_and_reports_stop_failure() -> None:
-    """Retain the setup failure and distinguish a confirmed stop failure."""
-    run_id: UUID = uuid4()
-    station_id: UUID = uuid4()
-    control = RunControl(run_id=run_id, station_id=station_id, connector_id=2)
-    control.bind_session(station_id=station_id, connector_id=2, transaction_id=17)
-    control.transition(
-        expected=Stage.STARTING, target=Stage.FAILED, failure_detail="readings unavailable"
-    )
-    request_id: UUID = uuid4()
-    with TestClient(create_control_app(control=control)) as client:
-        path: str = f"/runs/{run_id}"
-        response = client.post(f"{path}/finish", json={"request_id": str(request_id)})
-        assert response.status_code == 202 and response.json()["stage"] == "finishing"
-        control.transition(
-            expected=Stage.FINISHING, target=Stage.STOP_FAILED, failure_detail="stop rejected"
-        )
-        view = client.get(path).json()
-        assert view["stage"] == "stop_failed"
-        assert view["failure_detail"] == "readings unavailable"
-        assert view["stop_failure_detail"] == "stop rejected"
-        assert view["station_id"] == str(station_id)
-        assert view["connector_id"] == 2 and view["transaction_id"] == 17
-        retry = client.post(f"{path}/finish", json={"request_id": str(request_id)})
-        assert retry.status_code == 202 and retry.json()["stage"] == "stop_failed"
-
-
 def test_identifiers_and_failure_details_are_required_when_known() -> None:
     """Do not present an unidentified session as ready or silently replace it."""
     control = RunControl(run_id=uuid4(), station_id=uuid4(), connector_id=1)
@@ -177,8 +150,8 @@ def test_uncertain_advance_retry_does_not_start_another_advance() -> None:
         assert retry.json()["advance_request_id"] == str(request_id)
 
 
-def test_reconciled_advance_failure_can_be_cleaned_up() -> None:
-    """A verified advance failure can move to cleanup without another advance."""
+def test_control_model_allows_finish_after_reconciled_advance_failure() -> None:
+    """Test a model transition that the staged simulator does not currently perform."""
     control = RunControl(run_id=uuid4(), station_id=uuid4(), connector_id=1)
     control.bind_session(station_id=control.station_id, connector_id=1, transaction_id=42)
     control.transition(expected=Stage.STARTING, target=Stage.INITIAL_READY)
