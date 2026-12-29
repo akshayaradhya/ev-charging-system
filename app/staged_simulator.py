@@ -1,4 +1,4 @@
-"""Run one staged slowdown with a local, simulation-scoped control endpoint."""
+"""Run a staged charging profile with a local, simulation-scoped control endpoint."""
 
 import argparse
 import asyncio
@@ -6,6 +6,7 @@ import logging
 import math
 import socket
 from datetime import UTC, datetime
+from enum import StrEnum
 from uuid import UUID, uuid4
 
 import httpx
@@ -46,6 +47,40 @@ STOP_RESPONSE_TIMEOUT_SECONDS: float = 10
 RECOVERY_METER_VALUES_WH: tuple[int, int] = (10_007, 10_019)
 RECOVERY_MIN_RATE_RATIO: float = 0.75
 READING_RESPONSE_TIMEOUT_SECONDS: float = 10
+STABLE_METER_VALUES_WH: tuple[int, int, int] = (10_000, 10_006, 10_012)
+STABLE_MIN_RATE_RATIO: float = 0.75
+STABLE_MAX_RATE_RATIO: float = 1.25
+
+
+class Profile(StrEnum):
+    """Supported simulator profiles."""
+
+    SLOWDOWN = "slowdown"
+    STABLE = "stable"
+
+
+def rates_are_stable(readings: list[tuple[datetime, int]]) -> bool:
+    """Compare two positive-duration delivery intervals using device timestamps."""
+    if len(readings) != 3:
+        return False
+    first_at: datetime
+    first_wh: int
+    second_at: datetime
+    second_wh: int
+    third_at: datetime
+    third_wh: int
+    first_at, first_wh = readings[0]
+    second_at, second_wh = readings[1]
+    third_at, third_wh = readings[2]
+    first_seconds: float = (second_at - first_at).total_seconds()
+    second_seconds: float = (third_at - second_at).total_seconds()
+    first_energy: int = second_wh - first_wh
+    second_energy: int = third_wh - second_wh
+    if first_seconds <= 0 or second_seconds <= 0 or first_energy <= 0 or second_energy < 0:
+        return False
+    first_rate: float = first_energy / first_seconds
+    second_rate: float = second_energy / second_seconds
+    return STABLE_MIN_RATE_RATIO * first_rate <= second_rate <= STABLE_MAX_RATE_RATIO * first_rate
 
 
 def recovery_is_sufficient(readings: list[tuple[datetime, int]]) -> bool:
@@ -256,15 +291,16 @@ async def finish_session(
             control.transition(expected=Stage.FINISHING, target=Stage.OUTCOME_UNKNOWN)
 
 
-async def run_slowdown_scenario(
+async def run_profile(
     control: RunControl,
     client: httpx.AsyncClient,
     url: str,
     ocpp_identity: str,
     id_tag: str,
     diagnosis_seconds: float,
+    profile: Profile = Profile.SLOWDOWN,
 ) -> None:
-    """Create and hold a queryable slowdown, then attempt and verify a stop."""
+    """Create and hold a queryable profile, then attempt and verify a stop."""
     try:
         await station_matches(client, control.station_id, ocpp_identity, control.connector_id)
         async with websockets.connect(
@@ -345,7 +381,12 @@ async def run_slowdown_scenario(
                     )
                     return
                 readings: list[tuple[datetime, int]] = []
-                for index, energy_wh in enumerate(SLOWDOWN_METER_VALUES_WH):
+                values = (
+                    STABLE_METER_VALUES_WH
+                    if profile == Profile.STABLE
+                    else SLOWDOWN_METER_VALUES_WH
+                )
+                for index, energy_wh in enumerate(values):
                     if index:
                         await asyncio.sleep(SLOWDOWN_INTERVAL_SECONDS)
                     observed_at = datetime.now(UTC)
@@ -357,8 +398,18 @@ async def run_slowdown_scenario(
                         observed_at=observed_at.isoformat(),
                     )
                     readings.append((observed_at, energy_wh))
-                if not slowdown_is_sufficient(readings):
-                    raise RuntimeError("actual reading intervals do not establish a slowdown")
+                valid = (
+                    rates_are_stable(readings)
+                    if profile == Profile.STABLE
+                    else slowdown_is_sufficient(readings)
+                )
+                if not valid:
+                    control.transition(
+                        expected=Stage.STARTING,
+                        target=Stage.FAILED,
+                        failure_detail="profile rate did not meet criterion",
+                    )
+                    return
                 if not await wait_for_session(client, control, transaction_id, readings):
                     raise RuntimeError("session readings were not observed before the deadline")
                 if reader.done():
@@ -421,10 +472,13 @@ async def run(
     control_host: str,
     control_port: int,
     diagnosis_seconds: float,
+    profile: Profile = Profile.SLOWDOWN,
 ) -> None:
     """Serve control requests for one bounded simulator run."""
     control = RunControl(run_id=uuid4(), station_id=station_id, connector_id=connector)
-    app = create_control_app(control, advance_enabled=True, finish_after_failure=False)
+    app = create_control_app(
+        control, advance_enabled=profile == Profile.SLOWDOWN, finish_after_failure=False
+    )
     control_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     control_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     control_socket.bind((control_host, control_port))
@@ -442,8 +496,8 @@ async def run(
         print(f"Control port: {control_port}", flush=True)
         try:
             async with httpx.AsyncClient(base_url=gateway_url, timeout=2) as client:
-                await run_slowdown_scenario(
-                    control, client, url, ocpp_identity, id_tag, diagnosis_seconds
+                await run_profile(
+                    control, client, url, ocpp_identity, id_tag, diagnosis_seconds, profile
                 )
         finally:
             print(f"Run state: {control.view().stage.value}", flush=True)
@@ -457,13 +511,14 @@ async def run(
 
 
 def main() -> None:
-    """Parse a staged slowdown run's control and charger settings."""
+    """Parse a staged profile's control and charger settings."""
     configure_logging()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--station-id", type=UUID, required=True)
     parser.add_argument("--ocpp-identity", required=True)
     parser.add_argument("--connector", type=int, default=1)
     parser.add_argument("--id-tag", default="DEMO")
+    parser.add_argument("--profile", type=Profile, choices=list(Profile), default=Profile.SLOWDOWN)
     parser.add_argument("--url", default="ws://app:8000/ocpp")
     parser.add_argument("--gateway-url", default="http://app:8000")
     parser.add_argument("--control-host", default="0.0.0.0")
@@ -485,6 +540,7 @@ def main() -> None:
             control_host=args.control_host,
             control_port=args.control_port,
             diagnosis_seconds=args.diagnosis_seconds,
+            profile=args.profile,
         )
     )
 
