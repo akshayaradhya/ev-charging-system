@@ -1,31 +1,40 @@
 """Exercise event delivery, duplicates and recovery across the broker and database."""
 
+import json
+import subprocess
+import sys
+import time
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 from uuid import UUID, uuid4
 
+import httpx
+import pika
+import psycopg
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from activity_service.api import activity
 from activity_service.consumer import consume
 from activity_service.main import app
 from activity_service.repository import record_activity
+from app.stations.repository import find_station, record_connection, record_status, register_station
 from common.broker import QUARANTINE_QUEUE, QUEUE, connect_broker, declare_queue
 from common.db import connect
-from common.events import SessionEvent
+from common.events import EVENT_ADAPTER, SessionEvent, StationEvent
+from common.outbox import publish_one as publish_outbox
 from migrations.runner import migrate
 from session_service.models import StartSession, StopSession
 from session_service.publisher import publish_one
-from session_service.service import start, stop
+from session_service.service import get_session, start, stop
+from tests.test_end_to_end import free_port, start_server, stop_server
 
 
 def test_invalid_event_is_quarantined_and_next_event_is_processed(isolated_database: str) -> None:
     """Preserve invalid bytes and continue processing subsequent valid events."""
-    import time
-
-    import pika
 
     migrate(service="activity")
     station_id: UUID = uuid4()
@@ -52,7 +61,6 @@ def test_invalid_event_is_quarantined_and_next_event_is_processed(isolated_datab
             properties=pika.BasicProperties(message_id="invalid", expiration="1000"),
             mandatory=True,
         )
-        import json
 
         channel.basic_publish(
             exchange="",
@@ -82,9 +90,6 @@ def test_invalid_event_is_quarantined_and_next_event_is_processed(isolated_datab
 
 def test_quarantine_failure_does_not_acknowledge_invalid_event() -> None:
     """Leave the original delivery outstanding when quarantine publication fails."""
-    from types import SimpleNamespace
-
-    import pika
 
     class FailingChannel:
         """Model a rejected or unconfirmed quarantine publication."""
@@ -212,9 +217,6 @@ def test_delivery_recovery_and_deduplication(isolated_database: str) -> None:
 
 def test_consumer_process_restart_processes_queued_event(isolated_database: str) -> None:
     """A restarted consumer processes an event published while it was stopped."""
-    import subprocess
-    import sys
-    import time
 
     migrate(service="session")
     with connect() as conn:
@@ -287,13 +289,6 @@ def test_consumer_process_restart_processes_queued_event(isolated_database: str)
 
 def test_station_observations_and_session_timeline(isolated_database: str) -> None:
     """Run the actual gateway, publishers and consumer and query the combined history."""
-    import subprocess
-    import sys
-    import time
-
-    import httpx
-
-    from tests.test_end_to_end import free_port, start_server, stop_server
 
     migrate(service="station")
     migrate(service="session")
@@ -395,15 +390,6 @@ def test_station_observations_and_session_timeline(isolated_database: str) -> No
 
 def test_observation_and_event_roll_back_together(isolated_database: str) -> None:
     """A failing outbox insert cannot leave a committed connection or connector observation."""
-    import psycopg
-
-    from app.stations.repository import (
-        find_station,
-        record_connection,
-        record_status,
-        register_station,
-    )
-    from common.db import connect
 
     migrate(service="station")
     station_id = uuid4()
@@ -433,10 +419,6 @@ def test_observation_and_event_roll_back_together(isolated_database: str) -> Non
 
 def test_disconnect_preserves_active_session_and_reported_fault(isolated_database: str) -> None:
     """Record the observation without inventing a stop or losing device report details."""
-    from app.stations.repository import record_connection, record_status, register_station
-    from common.db import connect
-    from common.events import EVENT_ADAPTER, StationEvent
-    from session_service.service import get_session
 
     migrate(service="station")
     migrate(service="session")
@@ -489,9 +471,6 @@ def test_disconnect_preserves_active_session_and_reported_fault(isolated_databas
 
 def test_station_publication_retry_is_deduplicated(isolated_database: str) -> None:
     """A station publisher failure after broker confirmation keeps the same event pending."""
-    from app.stations.repository import record_connection, register_station
-    from common.events import EVENT_ADAPTER
-    from common.outbox import publish_one as publish_outbox
 
     migrate(service="station")
     migrate(service="activity")
@@ -533,9 +512,6 @@ def test_station_publication_retry_is_deduplicated(isolated_database: str) -> No
 
 def test_incomplete_station_event_is_rejected() -> None:
     """The activity consumer cannot accept a status event missing its report."""
-    from pydantic import ValidationError
-
-    from common.events import EVENT_ADAPTER
 
     with pytest.raises(ValidationError):
         EVENT_ADAPTER.validate_python(

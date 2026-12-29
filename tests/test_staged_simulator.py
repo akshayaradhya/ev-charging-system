@@ -1,17 +1,20 @@
 """Exercise the staged slowdown control endpoint against the gateway and session API."""
 
+import asyncio
 import os
 import subprocess
 import sys
 import tempfile
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
 import httpx
 import pytest
 
+from app import staged_simulator
+from app.simulator_control import RunControl, Stage
 from tests.test_end_to_end import free_port, start_server, stop_server
 
 
@@ -137,11 +140,6 @@ def test_staged_slowdown_finishes_after_request_or_timeout(
 
 def test_missing_session_evidence_does_not_become_ready(monkeypatch: pytest.MonkeyPatch) -> None:
     """A failed gateway query cannot establish that the session is queryable."""
-    import asyncio
-    from datetime import UTC
-
-    from app import staged_simulator
-    from app.simulator_control import RunControl, Stage
 
     control = RunControl(run_id=uuid4(), station_id=uuid4(), connector_id=1)
     control.bind_session(station_id=control.station_id, connector_id=1, transaction_id=42)

@@ -703,7 +703,6 @@ def start_disconnect_proxy(port: int, upstream: str) -> subprocess.Popen[bytes]:
 @pytest.mark.parametrize(argnames="failure_mode", argvalues=["http_503", "disconnect"])
 def test_internal_replay_and_post_commit_failure(failure_mode: str, isolated_database: str) -> None:
     """Recover from a 503 or dropped connection after a session service commit."""
-    from concurrent.futures import ThreadPoolExecutor
 
     session_port: int = free_port()
     proxy_port: int = free_port()

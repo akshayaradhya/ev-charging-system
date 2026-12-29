@@ -6,11 +6,13 @@ import subprocess
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
 import websockets
+from ocpp.v16 import ChargePoint
 from websockets.legacy.server import WebSocketServerProtocol
 from websockets.typing import Subprotocol
 
@@ -192,9 +194,6 @@ def test_lost_stop_response_with_unavailable_query_remains_unknown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A lost stop response and unavailable session query cannot confirm completion."""
-    from unittest.mock import AsyncMock, Mock
-
-    from ocpp.v16 import ChargePoint
 
     control = RunControl(run_id=uuid4(), station_id=uuid4(), connector_id=1)
     control.bind_session(station_id=control.station_id, connector_id=1, transaction_id=42)
@@ -247,9 +246,6 @@ def test_unexpected_stop_error_is_raised_after_reconciliation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An unexpected error remains visible without assuming the stop failed."""
-    from unittest.mock import AsyncMock, Mock
-
-    from ocpp.v16 import ChargePoint
 
     control = RunControl(run_id=uuid4(), station_id=uuid4(), connector_id=1)
     control.bind_session(station_id=control.station_id, connector_id=1, transaction_id=42)
