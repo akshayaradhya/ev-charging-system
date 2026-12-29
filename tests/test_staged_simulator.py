@@ -25,6 +25,7 @@ from tests.test_end_to_end import free_port, start_server, stop_server
         (False, False, "slowdown"),
         (True, True, "slowdown"),
         (True, False, "stable"),
+        (True, False, "sparse"),
     ],
 )
 def test_staged_profile_finishes_after_request_or_timeout(
@@ -103,23 +104,29 @@ def test_staged_profile_finishes_after_request_or_timeout(
             session = session_response.json()
             assert session["state"] == "active"
             assert "profile" not in session
-            expected_readings = [10000, 10006, 10012 if profile == "stable" else 10007]
+            if profile == "sparse":
+                expected_readings = [10000]
+            else:
+                expected_readings = [10000, 10006, 10012 if profile == "stable" else 10007]
             assert [reading["energy_wh"] for reading in session["readings"]] == expected_readings
             observed = [
                 datetime.fromisoformat(reading["observed_at"]) for reading in session["readings"]
             ]
-            first = (observed[1] - observed[0]).total_seconds()
-            second = (observed[2] - observed[1]).total_seconds()
-            assert first > 0 and second > 0
-            if profile == "stable":
-                assert 0.75 * 6 / first <= 6 / second <= 1.25 * 6 / first
-                assert 6 / second > 0.5 * 6 / first
+            first: float = 0
+            if profile != "sparse":
+                first = (observed[1] - observed[0]).total_seconds()
+                second = (observed[2] - observed[1]).total_seconds()
+                assert first > 0 and second > 0
+                if profile == "stable":
+                    assert 0.75 * 6 / first <= 6 / second <= 1.25 * 6 / first
+                    assert 6 / second > 0.5 * 6 / first
+                else:
+                    assert 1 / second <= 0.5 * 6 / first
+            if profile in {"stable", "sparse"}:
                 assert (
                     httpx.post(f"{path}/advance", json={"request_id": str(uuid4())}).status_code
                     == 409
                 )
-            else:
-                assert 1 / second <= 0.5 * 6 / first
             station = httpx.get(f"{base}/stations/{station_id}")
             assert station.status_code == 200 and station.json()["connection_state"] == "connected"
             assert "profile" not in station.json()

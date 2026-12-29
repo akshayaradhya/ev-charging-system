@@ -114,6 +114,37 @@ def test_stable_profile_does_not_become_ready_when_rates_do_not_match(
     assert [item["energy_wh"] for item in session.json()["readings"]] == [10000, 10006, 10012]
 
 
+def test_sparse_profile_waits_for_queryable_reading(
+    staged_services: tuple[str, str, str, UUID], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Do not mark sparse evidence ready when the session query is unavailable."""
+    base, _, identity, station_id = staged_services
+    control = RunControl(run_id=uuid4(), station_id=station_id, connector_id=1)
+    evidence = AsyncMock(return_value=False)
+    monkeypatch.setattr(staged_simulator, "wait_for_session", evidence)
+
+    async def exercise() -> None:
+        """Run the sparse profile with an unavailable evidence query."""
+        async with httpx.AsyncClient(base_url=base, timeout=2) as client:
+            await staged_simulator.run_profile(
+                control,
+                client,
+                base.replace("http://", "ws://") + "/ocpp",
+                identity,
+                "DEMO",
+                1,
+                staged_simulator.Profile.SPARSE,
+            )
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=20))
+    view = control.view()
+    assert view.stage == Stage.FAILED
+    evidence.assert_awaited_once()
+    session = httpx.get(f"{base}/sessions/{view.transaction_id}")
+    assert session.status_code == 200 and session.json()["state"] == "active"
+    assert [item["energy_wh"] for item in session.json()["readings"]] == [10000]
+
+
 def test_staged_deauthorized_start_sends_stop(
     staged_services: tuple[str, str, str, UUID],
 ) -> None:
