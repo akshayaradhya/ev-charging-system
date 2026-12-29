@@ -272,3 +272,173 @@ def test_unexpected_stop_error_is_raised_after_reconciliation(
         asyncio.run(exercise())
     evidence.assert_awaited_once()
     assert control.view().stage == Stage.OUTCOME_UNKNOWN
+
+
+def test_disconnect_after_recovery_is_visible_through_control_api(
+    staged_services: tuple[str, str, str, UUID], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Expose a failed run when the charger disconnects after recovery readiness."""
+    base, _, identity, station_id = staged_services
+    proxy_port, control_port = free_port(), free_port()
+    run_id = uuid4()
+    monkeypatch.setattr(staged_simulator, "uuid4", lambda: run_id)
+    monkeypatch.setattr(staged_simulator, "SLOWDOWN_INTERVAL_SECONDS", 0.5)
+    monkeypatch.setattr(staged_simulator, "CONTROL_RESULT_SECONDS", 2)
+
+    async def exercise() -> None:
+        """Run the simulator through a proxy that disconnects on demand."""
+        disconnect = asyncio.Event()
+
+        async def proxy(charger: WebSocketServerProtocol) -> None:
+            """Forward OCPP traffic until the test closes the connection."""
+            async with websockets.connect(
+                base.replace("http://", "ws://") + f"/ocpp/{identity}",
+                subprotocols=[Subprotocol("ocpp1.6")],
+            ) as upstream:
+
+                async def close_on_request() -> None:
+                    """Close the charger connection when recovery is ready."""
+                    await disconnect.wait()
+                    await charger.close()
+
+                closer = asyncio.create_task(close_on_request())
+                try:
+                    async for raw in charger:
+                        await upstream.send(raw)
+                        await charger.send(await upstream.recv())
+                finally:
+                    closer.cancel()
+                    await asyncio.gather(closer, return_exceptions=True)
+
+        async with websockets.serve(
+            proxy, "127.0.0.1", proxy_port, subprotocols=[Subprotocol("ocpp1.6")]
+        ):
+            task = asyncio.create_task(
+                staged_simulator.run(
+                    station_id,
+                    1,
+                    identity,
+                    "DEMO",
+                    f"ws://127.0.0.1:{proxy_port}",
+                    base,
+                    "127.0.0.1",
+                    control_port,
+                    20,
+                )
+            )
+            path = f"http://127.0.0.1:{control_port}/runs/{run_id}"
+            try:
+                async with httpx.AsyncClient() as client:
+                    async with asyncio.timeout(20):
+                        while True:
+                            try:
+                                response = await client.get(path)
+                                if response.json()["stage"] == "initial_ready":
+                                    break
+                            except httpx.ConnectError:
+                                pass
+                            assert not task.done()
+                            await asyncio.sleep(0.05)
+                        response = await client.post(
+                            f"{path}/advance", json={"request_id": str(uuid4())}
+                        )
+                        assert response.status_code == 202
+                        while (await client.get(path)).json()["stage"] != "recovery_ready":
+                            assert not task.done()
+                            await asyncio.sleep(0.05)
+                        disconnect.set()
+                        while True:
+                            view = (await client.get(path)).json()
+                            if view["stage"] == "failed":
+                                break
+                            assert not task.done()
+                            await asyncio.sleep(0.05)
+                        assert view["failure_detail"] == "simulation failed"
+                        assert (
+                            await client.get(f"{base}/sessions/{view['transaction_id']}")
+                        ).json()["state"] == "active"
+                with pytest.raises(RuntimeError, match="state failed"):
+                    await task
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(exercise())
+
+
+def test_unexpected_advance_error_keeps_unknown_result_available(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep the control API available before propagating an unexpected advance error."""
+    run_id, station_id = uuid4(), uuid4()
+    control_port = free_port()
+    monkeypatch.setattr(staged_simulator, "uuid4", lambda: run_id)
+    monkeypatch.setattr(staged_simulator, "CONTROL_RESULT_SECONDS", 2)
+    monkeypatch.setattr(
+        staged_simulator, "send_reading", AsyncMock(side_effect=TypeError("unexpected"))
+    )
+
+    async def scenario(control: RunControl, client: httpx.AsyncClient, *args: object) -> None:
+        """Reach advancement and inject an unexpected reading failure."""
+        control.bind_session(station_id, 1, 42)
+        control.transition(expected=Stage.STARTING, target=Stage.INITIAL_READY)
+        while control.view().stage != Stage.ADVANCING:
+            await asyncio.sleep(0.01)
+        reader = asyncio.create_task(asyncio.sleep(30))
+        try:
+            await staged_simulator.advance_to_recovery(
+                Mock(spec=ChargePoint), reader, client, control, 42, []
+            )
+        finally:
+            reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
+
+    monkeypatch.setattr(staged_simulator, "run_slowdown_scenario", scenario)
+
+    async def exercise() -> None:
+        """Read the unknown outcome through the real control endpoint."""
+        task = asyncio.create_task(
+            staged_simulator.run(
+                station_id,
+                1,
+                "station",
+                "DEMO",
+                "ws://unused",
+                "http://unused",
+                "127.0.0.1",
+                control_port,
+                20,
+            )
+        )
+        path = f"http://127.0.0.1:{control_port}/runs/{run_id}"
+        try:
+            async with httpx.AsyncClient() as client:
+                async with asyncio.timeout(10):
+                    while True:
+                        try:
+                            if (await client.get(path)).json()["stage"] == "initial_ready":
+                                break
+                        except httpx.ConnectError:
+                            pass
+                        assert not task.done()
+                        await asyncio.sleep(0.05)
+                    request_id = str(uuid4())
+                    assert (
+                        await client.post(f"{path}/advance", json={"request_id": request_id})
+                    ).status_code == 202
+                    while True:
+                        view = (await client.get(path)).json()
+                        if view["stage"] == "advance_outcome_unknown":
+                            break
+                        assert not task.done()
+                        await asyncio.sleep(0.05)
+                    assert view["advance_request_id"] == request_id
+            with pytest.raises(TypeError, match="unexpected"):
+                await task
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(exercise())
