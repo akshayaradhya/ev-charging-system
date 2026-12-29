@@ -209,15 +209,23 @@ curl -fsS 'http://localhost:8000/stations/REPLACE_WITH_STATION_ID/sessions?state
 
 Activity is asynchronous and limited to 100 events; an absent event may be delayed or outside the limit. To repeat after a session remains active, use a new station or another registered connector. Existing records remain in place.
 
-**Staged slowdown**
+**Staged profiles**
 
-Run the slowdown with a local control API to inspect its state and request a stop. Use a registered station and connector `1` without an active session. Replace the station ID and OCPP identity with your station's values:
+Run a staged profile with a local control API to inspect its state and request a stop. Use a registered station and connector `1` without an active session. Replace the station ID and OCPP identity with your station's values:
 
 ```sh
 docker compose run --rm -p 127.0.0.1:8003:8003 app \
   python -m app.staged_simulator --station-id REPLACE_WITH_STATION_ID \
-  --ocpp-identity demo-1
+  --ocpp-identity demo-1 --profile slowdown
 ```
+
+Replace `slowdown` with a profile name to choose a different scenario:
+
+- `slowdown` sends 10,000, 10,006 and 10,007 Wh. The second interval's rate must be at most half the first. This is the default and supports a later recovery stage.
+- `stable` sends 10,000, 10,006 and 10,012 Wh. The second interval's rate must be 75%–125% of the first.
+- `sparse` sends one 10,000 Wh reading, which is insufficient for a comparison of two reading-to-reading intervals. The session's start value and timestamp are also available.
+
+Rates use the readings' actual timestamps. `stable` and `sparse` have no advance stage. The readings do not establish a cause or a universal normal charging rate.
 
 In another terminal, replace `RUN_ID` with the ID printed by the simulator:
 
@@ -225,7 +233,7 @@ In another terminal, replace `RUN_ID` with the ID printed by the simulator:
 curl -fsS http://localhost:8003/runs/RUN_ID
 ```
 
-When the state is `initial_ready`, the slowdown readings are available through the session API. Request recovery with a UUID as the request ID:
+When the state is `initial_ready`, the readings are available through the session API. For `slowdown`, request recovery with a UUID as the request ID:
 
 ```sh
 curl -fsS -X POST http://localhost:8003/runs/RUN_ID/advance \
@@ -233,7 +241,7 @@ curl -fsS -X POST http://localhost:8003/runs/RUN_ID/advance \
   -d '{"request_id":"00000000-0000-4000-8000-000000000001"}'
 ```
 
-The simulator sends two more readings, 10,007 and 10,019 Wh. It sets `recovery_ready` when the readings are queryable and their average rate is at least 75% of the initial rate, using actual timestamps. An unverified reading leaves the run in `advance_outcome_unknown`; it is not sent again. The readings do not establish a cause or guarantee lasting recovery.
+Recovery sends 10,007 and 10,019 Wh. The state becomes `recovery_ready` when those readings are queryable and their rate is at least 75% of the initial rate. This does not guarantee that recovery will last.
 
 The simulator stops after two minutes at either ready stage by default; change this with `--diagnosis-seconds` or request an earlier stop with a different UUID:
 
@@ -243,13 +251,9 @@ curl -fsS -X POST http://localhost:8003/runs/RUN_ID/finish \
   -d '{"request_id":"00000000-0000-4000-8000-000000000002"}'
 ```
 
-Use a new request ID for each run and reuse it when retrying the same request. The state becomes `finished` when the simulator verifies the completed session, or `outcome_unknown` if it cannot verify the stop. A deauthorized start remains a failed scenario even if stopped.
+Use a new request ID for each run and reuse it when retrying the same request. The state becomes `finished` when the simulator verifies the completed session, or `outcome_unknown` if it cannot verify the stop. An unverified recovery reading leaves the run in `advance_outcome_unknown`; it is not sent again. A deauthorized start remains a failed scenario even if stopped.
 
 The unauthenticated control API is for local use and remains available for 10 seconds after the run ends. Its state is lost on restart. An interruption, setup failure or uncertain advance can leave a session active.
-
-**Stable comparison**
-
-Run the staged simulator command above with `--profile stable`. It sends 10,000, 10,006 and 10,012 Wh and reaches `initial_ready` when the readings are queryable and the second interval's average rate is 75%–125% of the first, using actual timestamps. This profile has no advance stage; finish it using the control API or wait for the timeout. The readings describe this simulation and do not establish a universal normal charging rate.
 
 ## Scope and limitations
 
