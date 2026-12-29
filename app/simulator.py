@@ -22,7 +22,7 @@ from websockets.typing import Subprotocol
 SLOWDOWN_METER_VALUES_WH: tuple[int, int, int] = (10_000, 10_006, 10_007)
 SLOWDOWN_INTERVAL_SECONDS: float = 3
 SLOWDOWN_MAX_RATE_RATIO: float = 0.5
-DEFAULT_INVESTIGATION_SECONDS: float = 120
+DEFAULT_DIAGNOSIS_SECONDS: float = 120
 
 
 async def run(
@@ -36,13 +36,13 @@ async def run(
     offline_seconds: float = 2,
     id_tag: str = "DEMO",
     slowdown: bool = False,
-    investigation_seconds: float = DEFAULT_INVESTIGATION_SECONDS,
+    diagnosis_seconds: float = DEFAULT_DIAGNOSIS_SECONDS,
 ) -> None:
-    """Connect a simulated charger and optionally run a session or investigation."""
+    """Connect a simulated charger and optionally run a session or diagnosis."""
     if slowdown and (not session or disconnect_after_start or reconnect_after_offline):
         raise ValueError("slowdown requires a session and cannot be combined with other modes")
-    if slowdown and (not math.isfinite(investigation_seconds) or investigation_seconds <= 0):
-        raise ValueError("investigation window must be a positive finite number of seconds")
+    if slowdown and (not math.isfinite(diagnosis_seconds) or diagnosis_seconds <= 0):
+        raise ValueError("diagnosis window must be a positive finite number of seconds")
     offline_transaction_id: int | None = None
     async with websockets.connect(
         uri=f"{url.rstrip('/')}/{ocpp_identity}", subprotocols=[Subprotocol("ocpp1.6")]
@@ -118,7 +118,7 @@ async def run(
                         reader=reader,
                         connector=connector,
                         transaction_id=transaction_id,
-                        investigation_seconds=investigation_seconds,
+                        diagnosis_seconds=diagnosis_seconds,
                     )
                 else:
                     await send_completion(
@@ -275,7 +275,7 @@ async def run_slowdown(
     reader: asyncio.Task[None],
     connector: int,
     transaction_id: int,
-    investigation_seconds: float,
+    diagnosis_seconds: float,
 ) -> None:
     """Send a slowdown profile, hold the connection, then report a stop."""
     readings: list[tuple[datetime, int]] = []
@@ -294,12 +294,12 @@ async def run_slowdown(
     if not slowdown_is_sufficient(readings=readings):
         raise RuntimeError("slowdown setup failed: actual reading intervals did not meet threshold")
     if reader.done():
-        raise RuntimeError("charger disconnected before the investigation window")
-    print(f"Investigation ready: transaction {transaction_id}", flush=True)
-    completed, _ = await asyncio.wait({reader}, timeout=investigation_seconds)
+        raise RuntimeError("charger disconnected before the diagnosis window")
+    print(f"Diagnosis ready: transaction {transaction_id}", flush=True)
+    completed, _ = await asyncio.wait({reader}, timeout=diagnosis_seconds)
     if completed:
         await reader
-        raise RuntimeError("charger disconnected during the investigation window")
+        raise RuntimeError("charger disconnected during the diagnosis window")
     await send_stop(
         charger=charger,
         transaction_id=transaction_id,
@@ -331,13 +331,13 @@ def main() -> None:
         "--offline-seconds", type=float, default=2, help="Seconds to wait before reconnecting."
     )
     parser.add_argument(
-        "--slowdown", action="store_true", help="With --session, run a slowdown investigation."
+        "--slowdown", action="store_true", help="With --session, run a slowdown diagnosis."
     )
     parser.add_argument(
-        "--investigation-seconds",
+        "--diagnosis-seconds",
         type=float,
-        default=DEFAULT_INVESTIGATION_SECONDS,
-        help="Connected slowdown investigation window in seconds (default: 120).",
+        default=DEFAULT_DIAGNOSIS_SECONDS,
+        help="Connected slowdown diagnosis window in seconds (default: 120).",
     )
     args: argparse.Namespace = parser.parse_args()
     if args.disconnect_after_start and not args.session:
@@ -350,10 +350,8 @@ def main() -> None:
         not args.session or args.disconnect_after_start or args.reconnect_after_offline
     ):
         parser.error("--slowdown requires --session and cannot be combined with disconnect modes")
-    if args.slowdown and (
-        not math.isfinite(args.investigation_seconds) or args.investigation_seconds <= 0
-    ):
-        parser.error("--investigation-seconds must be positive and finite")
+    if args.slowdown and (not math.isfinite(args.diagnosis_seconds) or args.diagnosis_seconds <= 0):
+        parser.error("--diagnosis-seconds must be positive and finite")
     if args.offline_seconds <= 0:
         parser.error("--offline-seconds must be positive")
     asyncio.run(
@@ -368,7 +366,7 @@ def main() -> None:
             offline_seconds=args.offline_seconds,
             id_tag=args.id_tag,
             slowdown=args.slowdown,
-            investigation_seconds=args.investigation_seconds,
+            diagnosis_seconds=args.diagnosis_seconds,
         )
     )
 

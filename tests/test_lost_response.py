@@ -1,4 +1,4 @@
-"""Exercise investigation after a committed OCPP start response is lost."""
+"""Exercise diagnosis after a committed OCPP start response is lost."""
 
 import asyncio
 import json
@@ -20,7 +20,7 @@ from app.simulator_control import RunControl, Stage
 from tests.test_end_to_end import free_port, start_server, stop_server
 
 
-def test_investigate_lost_start_response(isolated_database: str) -> None:
+def test_diagnose_lost_start_response(isolated_database: str) -> None:
     """A committed start is discoverable, but a repeated start cannot prove identity."""
     gateway_port: int = free_port()
     session_port: int = free_port()

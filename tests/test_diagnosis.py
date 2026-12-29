@@ -1,4 +1,4 @@
-"""Verify station discovery and investigation after a charger disconnects."""
+"""Verify station discovery and diagnosis after a charger disconnects."""
 
 import os
 import subprocess
@@ -20,9 +20,7 @@ from migrations.runner import migrate
 from tests.test_end_to_end import free_port, start_server, stop_server
 
 
-def test_user_investigates_disconnect(
-    isolated_database: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_user_diagnoses_disconnect(isolated_database: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """A real charger disconnect leaves the session active and its events discoverable."""
     migrate(service="station")
     migrate(service="session")
@@ -67,7 +65,7 @@ def test_user_investigates_disconnect(
                     env=os.environ.copy(),
                 )
             )
-        identity: str = f"investigate-{uuid4().hex}"
+        identity: str = f"diagnose-{uuid4().hex}"
         station_ids: list[str] = []
         for ocpp_identity in (identity, f"other-{uuid4().hex}", f"other-{uuid4().hex}"):
             response: httpx.Response = httpx.post(

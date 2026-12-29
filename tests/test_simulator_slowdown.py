@@ -43,9 +43,9 @@ def test_slowdown_uses_actual_intervals(
         ["--slowdown"],
         ["--session", "--slowdown", "--disconnect-after-start"],
         ["--session", "--slowdown", "--reconnect-after-offline"],
-        ["--session", "--slowdown", "--investigation-seconds", "0"],
-        ["--session", "--slowdown", "--investigation-seconds", "nan"],
-        ["--session", "--slowdown", "--investigation-seconds", "inf"],
+        ["--session", "--slowdown", "--diagnosis-seconds", "0"],
+        ["--session", "--slowdown", "--diagnosis-seconds", "nan"],
+        ["--session", "--slowdown", "--diagnosis-seconds", "inf"],
     ],
 )
 def test_invalid_slowdown_options_are_rejected(arguments: list[str]) -> None:
@@ -81,7 +81,7 @@ def test_failed_setup_never_announces_readiness(
                     reader=reader,
                     connector=1,
                     transaction_id=1,
-                    investigation_seconds=1,
+                    diagnosis_seconds=1,
                 )
         finally:
             reader.cancel()
@@ -90,7 +90,7 @@ def test_failed_setup_never_announces_readiness(
     asyncio.run(main=exercise())
     assert reading.await_count == 3
     stop.assert_not_awaited()
-    assert "Investigation ready" not in capsys.readouterr().out
+    assert "Diagnosis ready" not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("reader_times_out", [False, True])
@@ -130,12 +130,12 @@ def test_connection_loss_does_not_send_a_stop(
                     reader=reader,
                     connector=1,
                     transaction_id=1,
-                    investigation_seconds=1,
+                    diagnosis_seconds=1,
                 )
         finally:
             reader.cancel()
             await asyncio.gather(reader, return_exceptions=True)
 
     asyncio.run(main=exercise())
-    assert "Investigation ready: transaction 1" in capsys.readouterr().out
+    assert "Diagnosis ready: transaction 1" in capsys.readouterr().out
     stop.assert_not_awaited()
