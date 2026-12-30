@@ -5,6 +5,7 @@ import asyncio
 import logging
 import math
 import socket
+import traceback
 from datetime import UTC, datetime
 from enum import StrEnum
 from uuid import UUID, uuid4
@@ -456,8 +457,22 @@ async def run_profile(
             finally:
                 reader.cancel()
                 await asyncio.gather(reader, return_exceptions=True)
-    except Exception:
+    except Exception as exc:
         stage = control.view().stage
+        frames: list[traceback.FrameSummary] = traceback.extract_tb(exc.__traceback__)
+        log_event(
+            logger,
+            logging.ERROR,
+            "simulator.unexpected_error",
+            run_id=str(control.run_id),
+            station_id=str(control.station_id),
+            connector_id=control.connector_id,
+            stage=stage.value,
+            exception_type=type(exc).__name__,
+            traceback="\n".join(
+                f"{frame.filename}:{frame.lineno} in {frame.name}" for frame in frames
+            ),
+        )
         if stage in {Stage.STARTING, Stage.INITIAL_READY, Stage.RECOVERY_READY}:
             control.transition(
                 expected=stage, target=Stage.FAILED, failure_detail="simulation failed"
